@@ -266,34 +266,42 @@ def _safe_save(obj, path, min_free_gb=1.0, poll=300):
         time.sleep(poll)
 
 #
-# validation on full slices with global foreground Dice
+# validation on full slices: foreground Dice in two forms, from the same per-case tp/fp/fn counts
+#   "global": tp/fp/fn pooled over all validation voxels, one Dice per class (large cases weigh more);
+#             a class counts only if present in the reference somewhere in the validation set
+#   "case":   one Dice per case and class, averaged over the cases with equal weight, as the test set's
+#             mean Dice (evaluation/metrics.py dice: both empty -> NaN, skipped; prediction without a
+#             reference -> 0); a class counts if at least one case has a Dice for it
+# the foreground value is the mean over the counted classes (0 when none)
 #
-def run_val_dice(model, loader, device, num_classes):
+def val_dice_scores(model, loader, device, num_classes):
     model.eval()
     n_fg = max(num_classes - 1, 1)
-    tp = torch.zeros(n_fg)
-    fp = torch.zeros(n_fg)
-    fn = torch.zeros(n_fg)
+    counts = defaultdict(lambda: torch.zeros(3, n_fg, dtype=torch.float64))   # case -> [tp, fp, fn] x class
     amp = device.type == "cuda"
     chunk = [0]         # GPU sub batch cap, 0 = whole loader-batch, drops after a CUDA OOM
-    def _count(x, t):
+    def _count(x, t, names):
         with (torch.autocast("cuda", dtype=torch.bfloat16) if amp else contextlib.nullcontext()):
             pred_lab = model(x).argmax(1)                                    # [b, H, W]
+        per_class = []
         for c in range(1, num_classes):
-            p, tt, i = (pred_lab == c), (t == c), c - 1
-            tp[i] += (p & tt).sum().item()
-            fp[i] += (p & ~tt).sum().item()
-            fn[i] += (~p & tt).sum().item()
+            p, tt = (pred_lab == c), (t == c)
+            per_class.append(torch.stack([(p & tt).sum((1, 2)), (p & ~tt).sum((1, 2)),
+                                          (~p & tt).sum((1, 2))]))           # [3, b]
+        st = torch.stack(per_class, 1).cpu()                                 # [3, n_fg, b]
+        for j, name in enumerate(names):
+            counts[name] += st[:, :, j]
     with torch.no_grad():
         for batch in loader:
             data = batch["data"][0].float()                                 # [b, c, H, W] (cpu)
             target = batch["seg"][0][:, 0].long()                           # [b, H, W]
+            names = [f[0] for f in batch["fnames"]]                         # case file of each slice
             b, i = data.shape[0], 0
             while i < b:                                                    # forward in OOM safe chunks
                 step = min(chunk[0] or b, b - i)
                 try:
                     _count(data[i:i + step].to(device, non_blocking=True),
-                           target[i:i + step].to(device, non_blocking=True))
+                           target[i:i + step].to(device, non_blocking=True), names[i:i + step])
                     i += step
                 except RuntimeError as e:
                     if "out of memory" not in str(e).lower() or step == 1:
@@ -301,10 +309,27 @@ def run_val_dice(model, loader, device, num_classes):
                     torch.cuda.empty_cache()
                     chunk[0] = max(step // 2, 1)
                     print(f"CUDA OOM at chunk {step} -> retry at {chunk[0]}", flush=True)
-    dice = (2 * tp) / (2 * tp + fp + fn + 1e-8)         # per-class global Dice
-    present = (tp + fn) > 0                             # classes actually present in the val set
-    mean = dice[present].mean().item() if present.any() else 0.0
-    return mean, dice.tolist()
+    if not counts:
+        return {"global": (0.0, [0.0] * n_fg), "case": (0.0, [0.0] * n_fg)}
+    per_case = torch.stack(list(counts.values()))                           # [cases, 3, n_fg]
+    # global: pooled counts
+    tp, fp, fn = per_case.sum(0)
+    dice = (2 * tp) / (2 * tp + fp + fn + 1e-8)          # per-class global Dice
+    present = (tp + fn) > 0                              # classes actually present in the val set
+    g_mean = dice[present].mean().item() if present.any() else 0.0
+    # case: per-case Dice, NaN where prediction and reference are both empty, then mean over cases
+    tp, fp, fn = per_case[:, 0], per_case[:, 1], per_case[:, 2]              # [cases, n_fg]
+    denom = 2 * tp + fp + fn
+    case_dice = torch.where(denom > 0, 2 * tp / denom.clamp_min(1), torch.full_like(denom, float("nan")))
+    c_dice = torch.nanmean(case_dice, 0)                 # per-class mean over cases (NaN: no case counts)
+    counted = ~torch.isnan(c_dice)
+    c_mean = c_dice[counted].mean().item() if counted.any() else 0.0
+    return {"global": (g_mean, dice.tolist()), "case": (c_mean, c_dice.tolist())}
+
+
+def run_val_dice(model, loader, device, num_classes, metric="global"):
+    """(foreground Dice, per-class Dice) of the validation set; metric "global" or "case" (see above)."""
+    return val_dice_scores(model, loader, device, num_classes)[metric]
 
 #
 # test-time intensity perturbation, applied to the raw-image channel (0) only so any morph/static
@@ -769,6 +794,10 @@ def main():
     p.add_argument("--val-cases", type=int, default=config.HP["val_cases"])
     p.add_argument("--val-every", type=int, default=3)
     p.add_argument("--val-batch", type=int, default=config.HP["val_batch"])
+    # checkpoint selection, LR plateau and early stopping use this validation Dice: "global" pools all
+    # validation voxels (the default, all runs before 2026-11-29), "case" weighs every case equally, as
+    # the test set's mean Dice. Both are computed and logged; a resume must keep the run's choice
+    p.add_argument("--val-metric", choices=("global", "case"), default="global")
     p.add_argument("--fg-fraction", type=float, default=config.HP["fg_fraction"])
     p.add_argument("--grad-clip", type=float, default=config.HP["grad_clip"])
     p.add_argument("--se-lr-mult", type=float, default=10.0)
@@ -1025,19 +1054,26 @@ def main():
     best_path = os.path.join(results_dir, f"{stem}_best.pth")
     last_path = os.path.join(results_dir, f"{stem}_last.pth")
     if not args.test_only:
-        # selection metric is foreground Dice, best_dice tracks the best so far
+        # selection metric is foreground Dice (--val-metric), best_dice tracks the best so far
         start_epoch, best_dice, best_epoch = 1, -1.0, 0
         t0, val_curve = time.time(), []   # wall-clock + (epoch, fg_dice) learning curve for summary
+        other_metric = "case" if args.val_metric == "global" else "global"
+        other_curve = []                  # (epoch, fg_dice) of the metric not used for selection
         # resume from the full-state last.pth (model + optim + scheduler + counters)
         if args.resume and os.path.exists(last_path):
             ck = torch.load(last_path, map_location=device)
             if isinstance(ck, dict) and "model" in ck:
+                ck_metric = ck.get("val_metric", "global")   # checkpoints before 2026-11-29: global
+                if ck_metric != args.val_metric:
+                    sys.exit(f"!! {last_path} was trained with --val-metric {ck_metric}; resuming it with "
+                             f"--val-metric {args.val_metric} would compare Dice values of two kinds")
                 model.load_state_dict(ck["model"])
                 optimizer.load_state_dict(ck["optimizer"])
                 scheduler.load_state_dict(ck["scheduler"])
                 start_epoch = ck["epoch"] + 1
                 best_dice, best_epoch = ck["best_val"], ck.get("best_epoch", 0)
                 val_curve = ck.get("val_curve", [])   # restore learning curve
+                other_curve = ck.get(f"val_curve_{other_metric}", [])
                 print(f"resumed from epoch {ck['epoch']} (best fg-Dice={best_dice:.4f} @ ep {best_epoch}, "
                       f"{start_epoch - 1 - best_epoch}/{args.patience} epochs stale)")
         # loader workers seeded from the run seed and the start epoch: arms with the same seed get the
@@ -1070,13 +1106,17 @@ def main():
             if do_val:
                 if cuda:
                     torch.cuda.reset_peak_memory_stats(device)
-                vd, per_class = run_val_dice(model, val_loader, device, config.NUM_CLASSES)
+                scores = val_dice_scores(model, val_loader, device, config.NUM_CLASSES)
+                vd, per_class = scores[args.val_metric]
+                vo, per_class_o = scores[other_metric]
                 if cuda:
                     vram += f" val={_vram(device)}"
                 scheduler.step(-vd)    # scheduler minimises, we maximise Dice, so feed -Dice
                 print(f"epoch {epoch:3d}/{args.epochs}  train={tr:.4f}  val_fgDice={vd:.4f}  "
-                      f"[per-class {' '.join(f'{d:.3f}' for d in per_class)}]{vram}")
+                      f"[per-class {' '.join(f'{d:.3f}' for d in per_class)}]  "
+                      f"({other_metric} {vo:.4f} [{' '.join(f'{d:.3f}' for d in per_class_o)}]){vram}")
                 val_curve.append([epoch, round(vd, 5)])
+                other_curve.append([epoch, round(vo, 5)])
             else:
                 print(f"epoch {epoch:3d}/{args.epochs}  train={tr:.4f}  (val every {args.val_every}){vram}")
             if se_named:   # to see if the SE is actually learning, |Δ| per block + |SE| magnitude
@@ -1099,7 +1139,8 @@ def main():
             # last: full state so training can resume after an interruption
             _safe_save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
                         "scheduler": scheduler.state_dict(), "epoch": epoch, "best_val": best_dice,
-                        "best_epoch": best_epoch, "val_curve": val_curve}, last_path, args.min_free_gb)
+                        "best_epoch": best_epoch, "val_curve": val_curve, "val_metric": args.val_metric,
+                        f"val_curve_{other_metric}": other_curve}, last_path, args.min_free_gb)
             # early stop on epochs since last improvement (independent of --val-every)
             if args.patience and (epoch - best_epoch) >= args.patience:
                 print(f"early stop: no val fg-Dice improvement for {epoch - best_epoch} epochs "
@@ -1119,7 +1160,8 @@ def main():
                    "seconds": round(elapsed, 1),
                    "sec_per_epoch": round(elapsed / max(epoch - start_epoch + 1, 1), 2),
                    "updates": epoch * epoch_len, "patches": epoch * epoch_len * args.batch_size,
-                   "params_total": total, "params_frontend": front, "val_curve": val_curve}
+                   "params_total": total, "params_frontend": front, "val_metric": args.val_metric,
+                   "val_curve": val_curve, f"val_curve_{other_metric}": other_curve}
         with open(os.path.join(results_dir, f"{stem}_train.json"), "w") as f:
             json.dump(summary, f, indent=2)
         print(f"[{stem}] trained {epoch} ep in {elapsed / 60:.1f} min "

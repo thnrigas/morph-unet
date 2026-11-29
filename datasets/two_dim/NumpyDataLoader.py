@@ -156,8 +156,10 @@ class NumpyDataLoader(SlimDataLoaderBase):
         return self.get_data_from_array(open_arr)
 
     def __len__(self):
-        n_items = min(self.data_len // self.batch_size, self.num_batches)
-        return n_items
+        if self.mode == "train":
+            return min(self.data_len // self.batch_size, self.num_batches)
+        # val/test: ceil(N / B), the last batch may be partial, so every slice is seen exactly once
+        return min(-(-self.data_len // self.batch_size), self.num_batches)
 
     def __getitem__(self, item):
         if self.mode == "train":
@@ -169,29 +171,16 @@ class NumpyDataLoader(SlimDataLoaderBase):
             idxs = random.sample(range(self.data_len), min(self.batch_size, self.data_len))
             return self.get_data_from_array(self.np_data[idxs])
 
-        slice_idxs = self.slice_idxs
-        data_len = len(self.slices)
-        np_data = self.np_data
-
-        if item > len(self):
+        # val/test: consecutive batches over the fixed slice order, the last one partial when B does
+        # not divide N. The old modulo end index wrapped to the start for that batch and raised
+        # StopIteration, so the last N mod B slices of the whole list were never evaluated. Batches
+        # past the end still raise StopIteration, which is how the wrapper's epoch ends
+        # (WrappedDataset.__len__ = num_batches >= len(self))
+        if item >= len(self):
             raise StopIteration()
-        if (item * self.batch_size) == data_len:
-            raise StopIteration()
-
-        start_idx = (item * self.batch_size) % data_len
-        stop_idx = ((item + 1) * self.batch_size) % data_len
-
-        if ((item + 1) * self.batch_size) == data_len:
-            stop_idx = data_len
-
-        if stop_idx > start_idx:
-            idxs = slice_idxs[start_idx:stop_idx]
-        else:
-            raise StopIteration()
-
-        open_arr = np_data[idxs]
-
-        return self.get_data_from_array(open_arr)
+        start_idx = item * self.batch_size
+        stop_idx = min(start_idx + self.batch_size, self.data_len)
+        return self.get_data_from_array(self.np_data[self.slice_idxs[start_idx:stop_idx]])
 
     def get_data_from_array(self, open_array):
         data = []
