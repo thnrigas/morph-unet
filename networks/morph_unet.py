@@ -26,10 +26,18 @@
 #   bottleneck  - only the (parameter-heavy) center stage
 #
 
+import os
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
+
+if __package__ in (None, ""):          # allow `python networks/morph_unet.py` self-test
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from networks.morph_cuda import cuda_morph_available, soft_mpm2d, strict_morph2d
 
 
 #
@@ -92,6 +100,8 @@ class SoftMorph2d(nn.Module):
         self.beta.fill_(float(beta))
 
     def forward(self, x):
+        if cuda_morph_available(x):
+            return soft_mpm2d(x, self.se, self.b_dil, self.b_ero, self.alpha, self.k, self.beta)
         # unfold ONCE and share the neighbourhood tensor between the two paths: the
         # (B,C,k*k,H,W) cols are this layer's dominant activation.
         b = self.beta
@@ -234,6 +244,8 @@ class StrictMorph2d(nn.Module):
         return uM + wM.unsqueeze(0) + torch.log(prod.clamp_min(1e-30))
 
     def forward(self, x):
+        if cuda_morph_available(x):
+            return strict_morph2d(x, self.weight, self.b_dil, self.b_ero, self.k, self.beta)
         B, C, H, W = x.shape
         b = self.beta
         U = F.unfold(x, self.k, padding=self.pad)        # (B, in*k*k, H*W)
@@ -342,7 +354,12 @@ class Stage(nn.Module):
         # so they are NOT checkpointed -- checkpointing would only add a redundant recompute.
         # convmpm's log-domain channel matmul stores large (B,out,L) intermediates, so like the
         # soft-morph units it is checkpointed; only the cheap depthwise-conv twin (convsep) is not.
-        heavy = self.mode in ("morph", "half") and self.impl != "convsep"
+        # When fused CUDA kernels are active, SoftMorph2d ('fast'/'half') and 1x1 ConvMPM
+        # ('convmpm') have depthwise-conv-scale activations and skip redundant recompute; full
+        # spatial+channel 'paper' stages keep checkpointing on by default to bound multi-stage VRAM.
+        force_ckpt = os.environ.get("MORPH_FORCE_CKPT", "0") == "1"
+        need_ckpt = force_ckpt or (self.impl == "paper") or (not cuda_morph_available(x))
+        heavy = self.mode in ("morph", "half") and self.impl != "convsep" and need_ckpt
         if self.use_ckpt and heavy and self.training and torch.is_grad_enabled():
             return self.drop(checkpoint(self._forward, x, use_reentrant=False))
         return self.drop(self._forward(x))

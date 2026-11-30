@@ -30,10 +30,22 @@
 #
 
 import math
+import os
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+if __package__ in (None, ""):
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from networks.morph_cuda import (
+    cuda_morph_available,
+    soft_dilate2d,
+    soft_erode2d,
+    soft_dilate_erode2d,
+)
 
 
 #
@@ -118,6 +130,8 @@ class _SoftMorph(nn.Module):
         return cols.view(B, C, self.k * self.k, H, W)
 
     def dilate(self, x, se, debias=False):
+        if cuda_morph_available(x):
+            return soft_dilate2d(x, se, self.k, self.beta, debias=debias)
         n = self._neigh(x) + se
         out = torch.logsumexp(self.beta * n, dim=2) / self.beta
         if debias:
@@ -129,6 +143,8 @@ class _SoftMorph(nn.Module):
         return out
 
     def erode(self, x, se):
+        if cuda_morph_available(x):
+            return soft_erode2d(x, se, self.k, self.beta)
         n = self._neigh(x) - se
         return -torch.logsumexp(-self.beta * n, dim=2) / self.beta
 
@@ -174,6 +190,9 @@ class Gradient(_SoftMorph):
         self.se = nn.Parameter(_make_se(k, init, radius))
 
     def forward(self, x):
+        if cuda_morph_available(x):
+            dil, ero = soft_dilate_erode2d(x, self.se, self.k, self.beta, debias=False)
+            return (dil - ero).clamp(min=0.0)
         return (self.dilate(x, self.se) - self.erode(x, self.se)).clamp(min=0.0)
 
 class ASF(_SoftMorph):
@@ -248,9 +267,14 @@ class Leveling(_SoftMorph):
     def forward(self, x):
         sigma = F.softplus(self.raw_sigma)
         g = self._gaussian_blur(x, sigma)
-        for _ in range(self.iters):
-            g = torch.maximum(torch.minimum(x, self.dilate(g, self.se, debias=True)),
-                               self.erode(g, self.se))
+        if cuda_morph_available(g):
+            for _ in range(self.iters):
+                dil, ero = soft_dilate_erode2d(g, self.se, self.k, self.beta, debias=True)
+                g = torch.maximum(torch.minimum(x, dil), ero)
+        else:
+            for _ in range(self.iters):
+                g = torch.maximum(torch.minimum(x, self.dilate(g, self.se, debias=True)),
+                                   self.erode(g, self.se))
         return (x - g).clamp(min=0.0)
 
 #

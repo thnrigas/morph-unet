@@ -40,6 +40,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+if __package__ in (None, ""):
+    import os, sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from networks.morph_cuda import (
+    cuda_morph_available,
+    mpm1x1_routing_counts,
+    soft_morph2d_winner_rates,
+)
 from networks.morph_unet import (MorphUNet, MorphUnit, SoftMorph2d, Stage, ConvSepUnit,
                                   ConvMPMUnit, StrictMorph2d)
 
@@ -199,18 +208,21 @@ def collect_winner_rates(model, calib_batches, device):
         def hook(mod, inp):
             nonlocal centre
             x = inp[0]
-            k, pad = mod.k, mod.pad
-            kk = k * k
-            c = kk // 2                                # centre offset index
-            n = F.unfold(x, k, padding=pad)           # (B, in*kk, L)
-            B = x.shape[0]
-            ic = x.shape[1]
-            n = n.view(B, ic, kk, -1)                 # (B, in, kk, L)
-            se = mod.se[0, :, :, 0, 0].unsqueeze(0).unsqueeze(-1)   # (1, in, kk, 1)
-            val = n + se
-            dil_win = val.argmax(dim=2)               # (B, in, L)  dilation winner offset
-            ero_win = val.argmin(dim=2)               # (B, in, L)  erosion  winner offset
-            off = ((dil_win != c) | (ero_win != c)).float().mean(dim=(0, 2)).cpu()   # (in,)
+            if cuda_morph_available(x):
+                off = soft_morph2d_winner_rates(x, mod.se, mod.k).cpu()
+            else:
+                k, pad = mod.k, mod.pad
+                kk = k * k
+                c = kk // 2                                # centre offset index
+                n = F.unfold(x, k, padding=pad)           # (B, in*kk, L)
+                B = x.shape[0]
+                ic = x.shape[1]
+                n = n.view(B, ic, kk, -1)                 # (B, in, kk, L)
+                se = mod.se[0, :, :, 0, 0].unsqueeze(0).unsqueeze(-1)   # (1, in, kk, 1)
+                val = n + se
+                dil_win = val.argmax(dim=2)               # (B, in, L)  dilation winner offset
+                ero_win = val.argmin(dim=2)               # (B, in, L)  erosion  winner offset
+                off = ((dil_win != c) | (ero_win != c)).float().mean(dim=(0, 2)).cpu()   # (in,)
             if acc[name] is None:
                 acc[name] = off
             else:
@@ -491,16 +503,20 @@ def collect_morph_routing_importance(model, calib_batches, device, eps=1e-8, use
         if P > max_pos_per_batch:                        # cap positions to bound the argmax cost
             sel = sel[torch.randperm(P, device=sel.device)[:max_pos_per_batch]]
             P = sel.shape[0]
-        cmax = torch.zeros(inC * outC, device=sel.device)
-        cmin = torch.zeros(inC * outC, device=sel.device)
-        ar = torch.arange(outC, device=sel.device)
-        step = max(1, int(1e8 // (outC * inC)))          # chunk rows so (chunk,out,in) stays ~1e8 floats
-        for s in range(0, P, step):
-            sc = sel[s:s + step].unsqueeze(1) + W.unsqueeze(0)          # (p,out,in) = U_i + W_ji
-            wmax = sc.argmax(dim=2); wmin = sc.argmin(dim=2)            # (p,out) winning input channel
-            cmax += torch.bincount((wmax * outC + ar).flatten(), minlength=inC * outC).float()
-            cmin += torch.bincount((wmin * outC + ar).flatten(), minlength=inC * outC).float()
-        cmax = cmax.view(inC, outC).cpu(); cmin = cmin.view(inC, outC).cpu()
+        if cuda_morph_available(sel):
+            cmax, cmin = mpm1x1_routing_counts(sel, W)
+            cmax, cmin = cmax.cpu(), cmin.cpu()
+        else:
+            cmax = torch.zeros(inC * outC, device=sel.device)
+            cmin = torch.zeros(inC * outC, device=sel.device)
+            ar = torch.arange(outC, device=sel.device)
+            step = max(1, int(1e8 // (outC * inC)))          # chunk rows so (chunk,out,in) stays ~1e8 floats
+            for s in range(0, P, step):
+                sc = sel[s:s + step].unsqueeze(1) + W.unsqueeze(0)          # (p,out,in) = U_i + W_ji
+                wmax = sc.argmax(dim=2); wmin = sc.argmin(dim=2)            # (p,out) winning input channel
+                cmax += torch.bincount((wmax * outC + ar).flatten(), minlength=inC * outC).float()
+                cmin += torch.bincount((wmin * outC + ar).flatten(), minlength=inC * outC).float()
+            cmax = cmax.view(inC, outC).cpu(); cmin = cmin.view(inC, outC).cpu()
         Rmax[name] = cmax if Rmax[name] is None else Rmax[name] + cmax
         Rmin[name] = cmin if Rmin[name] is None else Rmin[name] + cmin
 

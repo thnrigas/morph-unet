@@ -33,7 +33,11 @@
 #   POLL=300         seconds between checks while waiting
 #   MORPH_NO_CKPT=1  morph arms train without gradient checkpointing (identical maths, faster, more
 #                    VRAM); if such an attempt fails (e.g. out of memory), the run's next tries go
-#                    back to checkpointing
+#                    back to checkpointing. With the fused CUDA kernels the morph gate does not
+#                    checkpoint anyway (MORPH_FORCE_CKPT=1 forces it)
+#   MORPH_NO_CUDA=1  the morph ops use the PyTorch reference instead of the fused CUDA kernels
+#                    (networks/morph_cuda.py). The two agree to ~1e-6 but are not bit-identical: keep
+#                    one backend for all arms of a comparison (each run prints which one it got)
 #   ARMS="baseline morph_self"   run only these arms (names without "grid_"; default: all five)
 #   SEED=1           passed as --seed; adds "_s1" to the tags (default: no flag, seed 42, no suffix)
 #   VAL_CASES=0      passed as --val-cases (0 = all validation volumes); adds "_fv" (0) or "_v<N>"
@@ -157,6 +161,10 @@ check_gpu() {
   python3 -c "import torch, sys; ok = torch.cuda.is_available(); \
 print('torch', torch.__version__, '| CUDA visible:', ok, '|', torch.cuda.get_device_name(0) if ok else '-'); \
 sys.exit(0 if ok else 1)" || { echo "!! torch sees no GPU: is the morph-unet env active?"; exit 1; }
+  # build (first time, cached in ~/.cache/torch_extensions) and report the fused morph CUDA kernels: a
+  # failed build silently falls back to the PyTorch ops, so print which backend the runs will use
+  echo "fused morph CUDA kernels loaded: $(python3 -c 'from networks import morph_cuda; \
+print(morph_cuda.cuda_morph_available())' 2>&1 | tail -n 1)"
 }
 
 case "$MODE" in

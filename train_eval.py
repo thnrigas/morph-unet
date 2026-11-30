@@ -200,9 +200,43 @@ def build_loaders(args):
     return train, val, test, in_channels
 
 #
-# run epoch
+# pre-norm biases: the bias of a conv whose output goes straight into an InstanceNorm (or a training-
+# mode BatchNorm) is cancelled by the norm's mean subtraction, so its true gradient is exactly 0 and
+# whatever is computed for it is rounding noise. Found at run time with hooks during one forward
+# (the conv output object is the norm's input), so it works for any architecture.
 #
-def run_epoch(model, loader, device, dice_loss, ce_loss, optimizer=None, morph_loss=None, grad_clip=5.0):
+class PreNormProbe:
+
+    def __init__(self, model):
+        self.outs, self.found, self.handles = {}, [], []
+        for m in model.modules():
+            if isinstance(m, torch.nn.Conv2d) and m.bias is not None:
+                self.handles.append(m.register_forward_hook(self._conv_out))
+            elif isinstance(m, (torch.nn.InstanceNorm2d, torch.nn.BatchNorm2d)):
+                self.handles.append(m.register_forward_pre_hook(self._norm_in))
+
+    def _conv_out(self, mod, inp, out):
+        self.outs[id(out)] = (mod, out)            # keep `out` alive so its id cannot be reused
+
+    def _norm_in(self, mod, inp):
+        hit = self.outs.get(id(inp[0]))
+        if hit is not None and hit[1] is inp[0] and all(hit[0].bias is not p for p in self.found):
+            self.found.append(hit[0].bias)
+
+    def close(self):
+        for h in self.handles:
+            h.remove()
+        self.outs.clear()
+        return self.found
+
+
+#
+# run epoch. grad_log (training only, --grad-log): a dict that collects, per optimizer step, the global
+# gradient norm BEFORE clipping, the same norm without the pre-norm biases, and those biases' norm
+# (rows under "rows"); the pre-norm biases are found on the first step. None: no extra work at all.
+#
+def run_epoch(model, loader, device, dice_loss, ce_loss, optimizer=None, morph_loss=None, grad_clip=5.0,
+              grad_log=None):
     train_mode = optimizer is not None
     model.train() if train_mode else model.eval()
     losses = []
@@ -214,21 +248,56 @@ def run_epoch(model, loader, device, dice_loss, ce_loss, optimizer=None, morph_l
             target = batch["seg"][0].long().to(device, non_blocking=True)   # [b, 1, H, W]
             if train_mode:
                 optimizer.zero_grad()
+            probe = PreNormProbe(model) if (train_mode and grad_log is not None
+                                            and grad_log.get("pre_norm") is None) else None
             with (torch.autocast("cuda", dtype=torch.bfloat16) if amp else contextlib.nullcontext()):
                 pred = model(data)
                 pred_softmax = F.softmax(pred, dim=1)
                 loss = dice_loss(pred_softmax, target.squeeze()) + ce_loss(pred, target.squeeze())
                 if morph_loss is not None:
                     loss = loss + morph_loss(pred_softmax)
+            if probe is not None:
+                grad_log["pre_norm"] = probe.close()
             if train_mode:
                 loss.backward()
                 # clip grad norm so a foreground-sparse batch with a sharp Dice gradient can't
                 # spike/diverge the epoch, tighter clip for sparse multi-class tasks
-                if grad_clip and grad_clip > 0:
+                if grad_log is not None:
+                    # measured before clipping (clip_grad_norm_ rescales the grads in place)
+                    bsq = sum((p.grad.float().pow(2).sum() for p in grad_log["pre_norm"] if p.grad is not None),
+                              torch.zeros((), device=device))
+                    total = torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), grad_clip if grad_clip and grad_clip > 0 else float("inf"))
+                    t, b = float(total), float(bsq) ** 0.5
+                    grad_log["rows"].append((t, max(t * t - b * b, 0.0) ** 0.5, b))
+                elif grad_clip and grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
             losses.append(loss.item())
     return float(np.mean(losses)) if losses else float("nan")
+
+
+def write_grad_log(grad_log, path, epoch, grad_clip):
+    """Append this epoch's per-step gradient norms to the CSV at `path` and print a one-line summary."""
+    rows, grad_log["rows"] = grad_log["rows"], []
+    if not rows:
+        return
+    new = not os.path.exists(path)
+    with open(path, "a") as f:
+        if new:
+            f.write("epoch,step,norm,norm_without_prenorm_bias,prenorm_bias_norm,clipped\n")
+        for i, (t, wo, b) in enumerate(rows, 1):
+            f.write(f"{epoch},{i},{t:.6g},{wo:.6g},{b:.6g},{int(bool(grad_clip) and grad_clip > 0 and t > grad_clip)}\n")
+    def pct(v, q):
+        s = sorted(v)
+        return s[min(len(s) - 1, int(q * len(s)))]
+    tot, wo, b = [r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows]
+    clip = grad_clip if grad_clip and grad_clip > 0 else float("inf")
+    print(f"  grad norm before clipping: median {pct(tot, .5):.3g}  p90 {pct(tot, .9):.3g}  max {max(tot):.3g}  "
+          f"clipped {100 * sum(t > clip for t in tot) / len(tot):.0f}% of {len(tot)} steps (clip {grad_clip:g}) | "
+          f"without the {len(grad_log['pre_norm'] or [])} pre-norm biases: median {pct(wo, .5):.3g}  "
+          f"over the clip {100 * sum(x > clip for x in wo) / len(wo):.0f}% | pre-norm bias norm median {pct(b, .5):.3g}",
+          flush=True)
 
 #
 # peak GPU memory since the last reset (CUDA only), as "allocated/reserved" in GB: allocated is what
@@ -820,6 +889,10 @@ def main():
     p.add_argument("--test-perturb", choices=["none", "gamma", "contrast", "noise"], default="none")
     p.add_argument("--perturb-strength", type=float, default=0.0)
     p.add_argument("--fast-eval", action="store_true")   # Dice-only test (skip slow HD95/ASSD)
+    # diagnostics: per-step gradient norm before clipping (CSV + a summary line per epoch), and stopping
+    # after training without the test-set evaluation; neither changes the training itself
+    p.add_argument("--grad-log", metavar="CSV", default=None)
+    p.add_argument("--skip-test", action="store_true")
     p.add_argument("--skip-existing", action="store_true")   # skip a point whose scores json already exists
     p.add_argument("--keep-static", action="store_true")   # keep the perturbed static dir (default: delete after eval)
     p.add_argument("--fold-mean", metavar="TAG")
@@ -1091,6 +1164,9 @@ def main():
         if anneal_beta:
             print(f"  beta anneal: {args.morph_beta:g} -> {args.morph_beta_final:g} "
                   f"(geometric over {args.epochs} epochs)")
+        grad_log = {"rows": [], "pre_norm": None} if args.grad_log else None
+        if grad_log is not None:
+            print(f"  logging the gradient norm before clipping, every step -> {args.grad_log}")
         for epoch in range(start_epoch, args.epochs + 1):
             if anneal_beta:
                 frac = (epoch - 1) / max(args.epochs - 1, 1)
@@ -1100,7 +1176,9 @@ def main():
             if cuda:
                 torch.cuda.reset_peak_memory_stats(device)
             tr = run_epoch(model, train_loader, device, dice_loss, ce_loss, optimizer, morph_loss,
-                           grad_clip=args.grad_clip)
+                           grad_clip=args.grad_clip, grad_log=grad_log)
+            if grad_log is not None:
+                write_grad_log(grad_log, args.grad_log, epoch, args.grad_clip)
             vram = f"  vram train={_vram(device)}" if cuda else ""
             do_val = (epoch % args.val_every == 0) or (epoch == args.epochs)
             if do_val:
@@ -1167,6 +1245,9 @@ def main():
         print(f"[{stem}] trained {epoch} ep in {elapsed / 60:.1f} min "
               f"({summary['sec_per_epoch']:.1f}s/ep) | best fg-Dice {best_dice:.4f} @ ep{best_epoch} "
               f"(90% @ ep{ep_to_thr}) | {total / 1e6:.2f}M params (front-end {front})")
+    if args.skip_test:
+        print(f"[{stem}] --skip-test: no test-set evaluation")
+        return
     ckpt = best_path if os.path.exists(best_path) else last_path
     state = torch.load(ckpt, map_location=device)
     if isinstance(state, dict) and "model" in state:   # last.pth is a full-state dict

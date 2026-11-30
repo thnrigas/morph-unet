@@ -10,6 +10,11 @@ papers
 # ...except tradseg's, which are real code (the method REGISTRY), not empty markers
 !tradseg/__init__.py
 !tradseg/methods/__init__.py
+# ...and the tests' (they import `tests.helpers`)
+!tests/__init__.py
 results
 *.log
 **__pycache__
+build/
+*.so
+*.egg-info/

@@ -19,15 +19,23 @@
 # half_morph, tie_mirror, beta annealing via set_beta).
 #
 
+import os
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 if __package__ in (None, ""):          # allow `python networks/morph_attention.py` self-test
-    import os, sys
+    import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from networks.morph_cuda import (
+    cuda_morph_available,
+    soft_dilate2d,
+    soft_erode2d,
+    soft_dilate_erode2d,
+)
 from networks.morph_unet import MorphUNet, SoftMorph2d
 
 
@@ -88,14 +96,18 @@ class GreyMorph2d(nn.Module):
         return torch.log((count(H)[:, None] * count(W)[None, :]).to(ref.dtype))
 
     def dilate(self, x):
-        b = self.beta
         se = self.se.flip(2) if self.reflect else self.se   # g(-o): the adjoint of erode (see above)
+        if cuda_morph_available(x):
+            return soft_dilate2d(x, se, self.k, self.beta, debias=False, neutral=self.pad_mode == "neutral")
+        b = self.beta
         out = torch.logsumexp(b * (self._neigh(x, float("-inf")) + se), dim=2)
         if self.pad_mode == "neutral":
             out = out - self._log_count(x.shape[2], x.shape[3], out)
         return out / b
 
     def erode(self, x):
+        if cuda_morph_available(x):
+            return soft_erode2d(x, self.se, self.k, self.beta, neutral=self.pad_mode == "neutral")
         b = self.beta                              # classical erosion: min over (neigh - SE)
         out = torch.logsumexp(-b * (self._neigh(x, float("inf")) - self.se), dim=2)
         if self.pad_mode == "neutral":
@@ -104,6 +116,15 @@ class GreyMorph2d(nn.Module):
 
     def opening(self, x):
         return self.dilate(self.erode(x))          # remove small BRIGHT structures
+
+    def tophat_bothat(self, x):
+        # (x - opening(x), closing(x) - x). With the CUDA kernels and an unreflected SE, the first erosion
+        # and dilation share one fused pass (same SE); a reflected dilation needs its own pass.
+        if cuda_morph_available(x) and not self.reflect:
+            neutral = self.pad_mode == "neutral"
+            dil, ero = soft_dilate_erode2d(x, self.se, self.k, self.beta, debias=False, neutral=neutral)
+            return x - self.dilate(ero), self.erode(dil) - x
+        return x - self.opening(x), self.closing(x) - x
 
     def closing(self, x):
         return self.erode(self.dilate(x))          # fill  small DARK   structures
@@ -157,8 +178,7 @@ class MorphAttentionGate(nn.Module):
 
     def _forward(self, x, g):
         s = g if self.source == "cross" else x     # the feature whose morphology drives the gate
-        tophat = s - self.morph.opening(s)         # bright thin structures
-        bothat = self.morph.closing(s) - s         # dark  thin structures
+        tophat, bothat = self.morph.tophat_bothat(s)   # bright / dark thin structures
         z = self.gate(torch.cat([tophat, bothat], dim=1))
         if self.warm > 0:
             gate = 1.0 + self.g * torch.tanh(z)    # half-active morphology at init (see __init__)
@@ -170,8 +190,11 @@ class MorphAttentionGate(nn.Module):
         # x: the encoder skip (gated); g: the upsampled decoder feature (needed for source="cross")
         if self.source == "cross" and g is None:
             raise ValueError("source='cross' needs the decoder feature g")
-        # 4 unfolds (open=2, close=2) on the full skip -> checkpoint in training to keep memory flat
-        if self.use_ckpt and self.training and torch.is_grad_enabled():
+        # 4 unfolds (open=2, close=2) on the full skip -> checkpoint in training to keep memory flat,
+        # unless the fused CUDA kernels are active (no unfold buffers; MORPH_FORCE_CKPT=1 forces it)
+        force_ckpt = os.environ.get("MORPH_FORCE_CKPT", "0") == "1"
+        if (self.use_ckpt and self.training and torch.is_grad_enabled()
+                and (force_ckpt or not cuda_morph_available(x))):
             return checkpoint(self._forward, x, g, use_reentrant=False)
         return self._forward(x, g)
 

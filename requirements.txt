@@ -8,3 +8,5 @@ batchgenerators==0.21
 scipy
 scikit-image
 pandas
+ninja
+pytest

@@ -32,6 +32,11 @@ import types
 import torch
 import torch.nn.functional as F
 
+if __package__ in (None, ""):
+    import os, sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from networks.morph_cuda import cuda_morph_available, strict_morph2d
 from networks.morph_unet import StrictMorph2d
 
 
@@ -52,10 +57,13 @@ def _lse_ext(U, W, beta, sign):
 
 
 def _masked_strict_forward(self, x):
+    keep = getattr(self, "_prune_keep", None)                 # (in,) bool or None
+    if cuda_morph_available(x):
+        return strict_morph2d(x, self.weight, self.b_dil, self.b_ero, self.k, self.beta,
+                              prune_keep=keep)
     b = self.beta
     U = F.unfold(x, self.k, padding=self.pad)                 # (B, in*kk, L)
     W = self.weight                                           # (out, in*kk)
-    keep = getattr(self, "_prune_keep", None)                 # (in,) bool or None
     if keep is not None and not bool(keep.all()):
         kk = self.k * self.k
         col_prune = (~keep).repeat_interleave(kk).view(1, -1)   # (1, in*kk)
