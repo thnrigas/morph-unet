@@ -51,7 +51,9 @@
 #   VAL_METRIC=case  passed as --val-metric: select the checkpoint (and drive the LR plateau and early
 #                    stopping) on the per-case mean validation Dice, every case weighted equally as in
 #                    the test set; adds "_pc" to the tags (default: global pooled Dice, no suffix)
-# LAYOUT, PATCH, BATCH, SEED, VAL_CASES and VAL_METRIC are part of the tag, so such runs never collide with the
+#   ELASTIC=0        passed as --no-elastic: training augmentation without the elastic deformation
+#                    (as nnU-Net); adds "_ne" to the tags (default: elastic on, no suffix)
+# LAYOUT, PATCH, BATCH, SEED, VAL_CASES, VAL_METRIC and ELASTIC are part of the tag, so such runs never collide with the
 # seed-42 grid; PATIENCE is not (the patience-100 runs continued the patience-30 ones under the same
 # tags). The smoke mode takes the same variables (tags smoke_<arm><suffix>). Examples:
 #   ARMS="baseline morph_self" SEED=1 VAL_CASES=0 PATIENCE=50 MORPH_NO_CKPT=1 bash scripts/attn_grid.sh grid 1
@@ -78,7 +80,7 @@ if [[ -n "${ARMS:-}" ]]; then
 else
   ARMS=("${ALL_ARMS[@]}")
 fi
-# tag suffix and extra flags from LAYOUT / PATCH / BATCH / VAL_BATCH / SEED / VAL_CASES / VAL_METRIC (empty when
+# tag suffix and extra flags from LAYOUT / PATCH / BATCH / VAL_BATCH / SEED / VAL_CASES / VAL_METRIC / ELASTIC (empty when
 # unset: the seed-42 grid's tags). config.py reads LAYOUT from the environment itself, and
 # train_eval.py refuses an axial run whose tag lacks "_ax" (and the reverse)
 SUFFIX=""; EXTRA=""
@@ -99,6 +101,11 @@ case "${VAL_METRIC:-global}" in
   global) ;;
   case)   SUFFIX+="_pc"; EXTRA+=" --val-metric case" ;;
   *)      echo "!! VAL_METRIC must be global or case, not '$VAL_METRIC'"; exit 1 ;;
+esac
+case "${ELASTIC:-1}" in
+  1) ;;
+  0) SUFFIX+="_ne"; EXTRA+=" --no-elastic" ;;
+  *) echo "!! ELASTIC must be 1 or 0, not '$ELASTIC'"; exit 1 ;;
 esac
 flags() {   # train_eval.py flags of an arm
   case "$1" in

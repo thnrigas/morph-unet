@@ -54,7 +54,8 @@ class NumpyDataSet(object):
     TODO
     """
     def __init__(self, base_dir, mode="train", batch_size=16, num_batches=10000000, num_processes=8, num_cached_per_queue=8 * 4, target_size=128,
-                 file_pattern='*.npy', label_slice=1, input_slice=(0,), do_reshuffle=True, keys=None, fg_fraction=0.33):
+                 file_pattern='*.npy', label_slice=1, input_slice=(0,), do_reshuffle=True, keys=None, fg_fraction=0.33,
+                 elastic=True):
 
         data_loader = NumpyDataLoader(base_dir=base_dir, mode=mode, batch_size=batch_size, num_batches=num_batches, file_pattern=file_pattern,
                                       input_slice=input_slice, label_slice=label_slice, keys=keys, target_size=target_size, fg_fraction=fg_fraction)
@@ -64,7 +65,7 @@ class NumpyDataSet(object):
         self.do_reshuffle = do_reshuffle
         self.number_of_slices = 1
 
-        self.transforms = get_transforms(mode=mode, target_size=target_size)
+        self.transforms = get_transforms(mode=mode, target_size=target_size, elastic=elastic)
         self.augmenter = MultiThreadedDataLoader(data_loader, self.transforms, num_processes=num_processes,
                                                  num_cached_per_queue=num_cached_per_queue,
                                                  shuffle=do_reshuffle)

@@ -23,16 +23,19 @@ from batchgenerators.transforms.utility_transforms import NumpyToTensor
 import numpy as np
 
 
-def get_transforms(mode="train", target_size=128):
+def get_transforms(mode="train", target_size=128, elastic=True):
     # cropping (train/val patches) and padding (test full slices) happen in the data
     # loader at native resolution, so there is no resize here.
+    # elastic: the elastic deformation of SpatialTransform, applied to every training sample when on
+    # (p_el_per_sample is left at batchgenerators' default of 1). --no-elastic turns it off, as in
+    # nnU-Net (p_elastic_deform=0); rotation, scaling and mirroring are unchanged.
     tranform_list = []
 
     if mode == "train":
         tranform_list = [MirrorTransform(axes=(1,)),
                          SpatialTransform(patch_size=(target_size, target_size), random_crop=False,
                                           patch_center_dist_from_border=target_size // 2,
-                                          do_elastic_deform=True, alpha=(0., 900.), sigma=(20., 30.),
+                                          do_elastic_deform=elastic, alpha=(0., 900.), sigma=(20., 30.),
                                           do_rotation=True, p_rot_per_sample=0.8,
                                           angle_x=(-15. / 360 * 2. * np.pi, 15. / 360 * 2. * np.pi), angle_y=(0, 1e-8), angle_z=(0, 1e-8),
                                           scale=(0.85, 1.25), p_scale_per_sample=0.8,

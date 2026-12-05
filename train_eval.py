@@ -184,7 +184,8 @@ def build_loaders(args):
     input_slice = tuple(range(1 + n_static))
     label_slice = 1 + n_static
     common = dict(target_size=args.patch_size, batch_size=args.batch_size, input_slice=input_slice,
-                  label_slice=label_slice, num_processes=args.num_workers, fg_fraction=args.fg_fraction)
+                  label_slice=label_slice, num_processes=args.num_workers, fg_fraction=args.fg_fraction,
+                  elastic=not args.no_elastic)   # only the train transforms deform; val/test have none
     cap = dict(num_batches=args.iters_per_epoch) if args.iters_per_epoch > 0 else {}
     train = None if args.test_only else NumpyDataSet(data_dir, keys=tr, **common, **cap)
     # val: full-slice like test, --val-cases caps to a fixed subset of volumes,
@@ -868,6 +869,8 @@ def main():
     # the test set's mean Dice. Both are computed and logged; a resume must keep the run's choice
     p.add_argument("--val-metric", choices=("global", "case"), default="global")
     p.add_argument("--fg-fraction", type=float, default=config.HP["fg_fraction"])
+    # training augmentation without the elastic deformation (nnU-Net has it off); the grid script adds "_ne"
+    p.add_argument("--no-elastic", action="store_true")
     p.add_argument("--grad-clip", type=float, default=config.HP["grad_clip"])
     p.add_argument("--se-lr-mult", type=float, default=10.0)
     # static input channels
