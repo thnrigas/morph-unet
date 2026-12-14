@@ -143,7 +143,7 @@ class LevelStats:
             return
         r0 = int(torch.randint(0, x.shape[2] - S + 1, (1,), generator=self.gen))
         c0 = int(torch.randint(0, x.shape[3] - S + 1, (1,), generator=self.gen))
-        xc = x[:1, :, r0:r0 + S, c0:c0 + S].float()
+        xc = x[:1, :, r0:r0 + S, c0:c0 + S].float().contiguous()
         C = xc.shape[1]
         N = F.unfold(xc, k).view(C, k * k, -1)                       # every k x k window inside the crop
         se = m.se.detach().view(C, k * k).float()
@@ -267,7 +267,7 @@ def instrument(model, st):
             if st["collect"]:
                 if name not in st["stats"]:
                     st["stats"][name] = LevelStats(2 ** LEVELS.index(name), gate.shape[1], gate.device, st["gen"])
-                st["stats"][name].add(m, x, gate, th, bh, st["lab"])
+                st["stats"][name].add(m.morph, x, gate, th, bh, st["lab"])   # m.morph: the GreyMorph2d
             if mode == "chmean":
                 gate = gate.mean(dim=(2, 3), keepdim=True)
             return x * gate
