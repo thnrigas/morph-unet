@@ -134,29 +134,51 @@ class GreyMorph2d(nn.Module):
 
 
 #
-# morphological spatial attention gate: gate = sigmoid(conv1x1([top-hat, bottom-hat])),
-# out = x * gate. per-channel [0,1] re-weighting driven purely by morphological saliency.
+# Morphological attention rescales each skip channel at each pixel. With warm=0,
+# out = x * (2 * sigmoid(logits)), so zero logits give the identity.
 # source : which feature the hats are computed on; the gate always multiplies the skip `x`.
 #   "self"  - the skip `x` itself
 #   "cross" - the decoder context `g` (the upsampled decoder feature, same C/H/W as the skip). Same
 #             parameters as self (only the hats' input changes); the 1x1 conv mixes all of g's hat
 #             channels, so g's and x's channels need not correspond.
+#   "ctx"   - the hats of the skip AND the decoder feature g, mixed in one hidden layer of width C
+#             (Attention U-Net style, Oktay et al. 2018, with a morphological skip term and one gate
+#             per channel instead of one per pixel):
+#                 t = W_h [tophat(x); bothat(x)] + W_g g + b,   gate = 2*sigmoid(psi(relu(t))),
+#             all 1x1. W_h and W_g are ONE conv `ctx_in` over cat[tophat, bothat, g] (input channels
+#             0..2C-1 are W_h, 2C..3C-1 are W_g; its bias is the only b), Kaiming-normal (fan_in = 3C,
+#             relu) with a zero bias. psi keeps the name `gate` (C -> C here, 2C -> C in self/cross)
+#             and starts at zero, so gate = 1 at init (output = x), the identity start of the other
+#             arms. 4C^2 + 11C parameters per gate with k = 3 (self: 2C^2 + 10C).
 # The warm init is refused for "cross": it pairs hat channel c with skip channel c, which is only
 # meaningful when both come from the same tensor (self); for cross it is an arbitrary pairing.
+# "ctx" has no warm start (its identity comes from the zero psi), so it takes warm = 0 only.
 #
 class MorphAttentionGate(nn.Module):
 
     def __init__(self, channels, k=3, beta=10.0, warm=0.0, pad="neutral", reflect=True, source="self"):
         super().__init__()
-        if source not in ("self", "cross"):
-            raise ValueError("source must be 'self' or 'cross'")
+        if source not in ("self", "cross", "ctx"):
+            raise ValueError("source must be 'self', 'cross' or 'ctx'")
         if source == "cross" and warm > 0:
             raise ValueError("the warm init pairs hat channel c with skip channel c, which has no meaning "
                              "when the hats come from the decoder; use warm=0 (2*sigmoid, identity init) "
                              "with source='cross'")
+        if source == "ctx" and warm != 0:
+            raise ValueError("source='ctx' has no warm start: its identity init comes from the zero psi; "
+                             "use warm=0")
         self.use_ckpt = True                       # toggled by MorphUNet.set_checkpointing
         self.source = source
         self.morph = GreyMorph2d(channels, k=k, beta=beta, pad=pad, reflect=reflect)
+        if source == "ctx":
+            self.ctx_in = nn.Conv2d(3 * channels, channels, 1)   # [W_h | W_g] and the shared bias b
+            self.gate = nn.Conv2d(channels, channels, 1)         # psi
+            nn.init.kaiming_normal_(self.ctx_in.weight, mode="fan_in", nonlinearity="relu")
+            nn.init.zeros_(self.ctx_in.bias)
+            nn.init.zeros_(self.gate.weight)                     # gate = 2*sigmoid(0) = 1 at init
+            nn.init.zeros_(self.gate.bias)
+            self.warm = 0.0
+            return
         self.gate = nn.Conv2d(2 * channels, channels, 1)
         self.warm = float(warm)
         if self.warm > 0:
@@ -177,6 +199,13 @@ class MorphAttentionGate(nn.Module):
             nn.init.zeros_(self.gate.bias)
 
     def _forward(self, x, g):
+        if self.source == "ctx":
+            # hats of the skip + decoder feature -> one hidden 1x1 layer -> relu -> psi (see the class notes).
+            # utilities/gate_train_diag.py samples the input of `ctx_in` with a forward hook, so keep the
+            # triple concat as that conv's input
+            tophat, bothat = self.morph.tophat_bothat(x)
+            t = self.ctx_in(torch.cat([tophat, bothat, g], dim=1))
+            return x * (2.0 * torch.sigmoid(self.gate(torch.relu(t))))
         s = g if self.source == "cross" else x     # the feature whose morphology drives the gate
         tophat, bothat = self.morph.tophat_bothat(s)   # bright / dark thin structures
         z = self.gate(torch.cat([tophat, bothat], dim=1))
@@ -187,9 +216,15 @@ class MorphAttentionGate(nn.Module):
         return x * gate
 
     def forward(self, x, g=None):
-        # x: the encoder skip (gated); g: the upsampled decoder feature (needed for source="cross")
+        # x: the encoder skip (gated); g: the upsampled decoder feature (needed for "cross" and "ctx")
         if self.source == "cross" and g is None:
             raise ValueError("source='cross' needs the decoder feature g")
+        if self.source == "ctx":
+            if g is None:
+                raise ValueError("source='ctx' needs the decoder feature g")
+            if g.shape != x.shape:
+                raise ValueError(f"source='ctx' needs g with the skip's shape: x {tuple(x.shape)}, "
+                                 f"g {tuple(g.shape)}")
         # 4 unfolds (open=2, close=2) on the full skip -> checkpoint in training to keep memory flat,
         # unless the fused CUDA kernels are active (no unfold buffers; MORPH_FORCE_CKPT=1 forces it)
         force_ckpt = os.environ.get("MORPH_FORCE_CKPT", "0") == "1"
@@ -208,8 +243,10 @@ class MorphAttentionGate(nn.Module):
 #            Only the gates; the backbone's morphological layers keep their own padding.
 # attn_reflect : adjoint dilation (reflected SE), so the hats come from true openings/closings
 #                (see GreyMorph2d). False reproduces the earlier runs.
-# attn_src : "self" (hats of the skip) or "cross" (hats of the upsampled decoder feature), see
-#            MorphAttentionGate. The gate always multiplies the skip.
+# attn_src : "self" (hats of the skip), "cross" (hats of the upsampled decoder feature) or "ctx"
+#            (hats of the skip and the decoder feature in one hidden layer), see MorphAttentionGate.
+#            The gate always multiplies the skip; the decoder feature it reads is the same tensor
+#            that goes into the decoder concat.
 #
 class MorphAttentionUNet(MorphUNet):
 
@@ -246,8 +283,9 @@ class MorphAttentionUNet(MorphUNet):
         e3 = self.enc3(self.pool(e2))
         e4 = self.enc4(self.pool(e3))
         c = self.center(self.pool(e4))
-        # gate each skip by morphological saliency (of the skip, or of the upsampled decoder feature
-        # for cross) before concatenation; each upsampled feature is computed once and used for both
+        # gate each skip by morphological saliency (of the skip, of the upsampled decoder feature for
+        # cross, or of the skip mixed with that feature for ctx) before concatenation; each upsampled
+        # feature is computed once and used for both
         u4 = self.up4(c);  d4 = self.dec4(torch.cat([u4, self.att4(e4, u4)], 1))
         u3 = self.up3(d4); d3 = self.dec3(torch.cat([u3, self.att3(e3, u3)], 1))
         u2 = self.up2(d3); d2 = self.dec2(torch.cat([u2, self.att2(e2, u2)], 1))

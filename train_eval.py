@@ -236,31 +236,47 @@ class PreNormProbe:
 # gradient norm BEFORE clipping, the same norm without the pre-norm biases, and those biases' norm
 # (rows under "rows"); the pre-norm biases are found on the first step. None: no extra work at all.
 #
+#
+# gate_diag (training only, --gate-diag-every): a utilities.gate_train_diag.GateTrainDiag. On the steps it
+# wants (counted from 1 in the epoch) it is armed for the forward only, disarmed in `finally` before the
+# backward (a checkpoint recomputation never records), and reads the weight gradients after the backward,
+# before clipping and the optimizer step. None: no extra work at all.
+#
 def run_epoch(model, loader, device, dice_loss, ce_loss, optimizer=None, morph_loss=None, grad_clip=5.0,
-              grad_log=None):
+              grad_log=None, gate_diag=None):
     train_mode = optimizer is not None
     model.train() if train_mode else model.eval()
     losses = []
     amp = device.type == "cuda"   # bf16 autocast on CUDA
     ctx = torch.enable_grad() if train_mode else torch.no_grad()
     with ctx:
-        for batch in loader:
+        for step, batch in enumerate(loader, 1):
             data = batch["data"][0].float().to(device, non_blocking=True)   # [b, c, H, W]
-            target = batch["seg"][0].long().to(device, non_blocking=True)   # [b, 1, H, W]
+            labels = batch["seg"][0].long()  # augmented CPU masks [b, 1, H, W]
+            target = labels.to(device, non_blocking=True)
             if train_mode:
                 optimizer.zero_grad()
             probe = PreNormProbe(model) if (train_mode and grad_log is not None
                                             and grad_log.get("pre_norm") is None) else None
-            with (torch.autocast("cuda", dtype=torch.bfloat16) if amp else contextlib.nullcontext()):
-                pred = model(data)
-                pred_softmax = F.softmax(pred, dim=1)
-                loss = dice_loss(pred_softmax, target.squeeze()) + ce_loss(pred, target.squeeze())
-                if morph_loss is not None:
-                    loss = loss + morph_loss(pred_softmax)
+            diag_step = train_mode and gate_diag is not None and gate_diag.wants(step)
+            if diag_step:
+                gate_diag.arm(step, labels if config.TASK == "Task08_HepaticVessel" else None)
+            try:
+                with (torch.autocast("cuda", dtype=torch.bfloat16) if amp else contextlib.nullcontext()):
+                    pred = model(data)
+                    pred_softmax = F.softmax(pred, dim=1)
+                    loss = dice_loss(pred_softmax, target.squeeze()) + ce_loss(pred, target.squeeze())
+                    if morph_loss is not None:
+                        loss = loss + morph_loss(pred_softmax)
+            finally:
+                if diag_step:
+                    gate_diag.disarm()
             if probe is not None:
                 grad_log["pre_norm"] = probe.close()
             if train_mode:
                 loss.backward()
+                if diag_step:
+                    gate_diag.after_backward()   # weight gradients before clipping and the optimizer step
                 # clip grad norm so a foreground-sparse batch with a sharp Dice gradient can't
                 # spike/diverge the epoch, tighter clip for sparse multi-class tasks
                 if grad_log is not None:
@@ -811,10 +827,13 @@ def main():
                    help="border handling of the gate morphology: 'neutral' = -inf/+inf (the max/min "
                         "identity) with a log-mean-exp, no border rim; 'zero' = the original zero "
                         "padding, needed to reproduce or re-evaluate the earlier unet_morphattn* runs")
-    p.add_argument("--morph-attn-src", choices=["self", "cross"], default="self",
-                   help="feature the gate's top-/bottom-hats are computed on: 'self' = the skip, "
-                        "'cross' = the upsampled decoder feature; the gate always multiplies the skip. "
-                        "'cross' requires --morph-attn-warm 0")
+    p.add_argument("--morph-attn-src", choices=["self", "cross", "ctx"], default="self",
+                   help="what drives the gate: 'self' = the top-/bottom-hats of the skip, 'cross' = the hats of "
+                        "the upsampled decoder feature, 'ctx' = the hats of the skip and the decoder feature g "
+                        "mixed in one hidden 1x1 layer of width C, 2*sigmoid(psi(relu(W_h[TH;BH] + W_g g + b))) "
+                        "(Attention U-Net style, identity init through a zero psi). The gate always multiplies "
+                        "the skip. 'cross' and 'ctx' require --morph-attn-warm 0; 'ctx' also --morph-attn and "
+                        "--morph-unet")
     p.add_argument("--morph-attn-reflect", choices=["on", "off"], default="on",
                    help="'on' = dilation uses the reflected SE (the adjoint of the erosion), so the hats "
                         "come from true openings/closings; 'off' = the original code, needed to "
@@ -895,6 +914,15 @@ def main():
     # diagnostics: per-step gradient norm before clipping (CSV + a summary line per epoch), and stopping
     # after training without the test-set evaluation; neither changes the training itself
     p.add_argument("--grad-log", metavar="CSV", default=None)
+    # training diagnostics of the ctx gates (utilities/gate_train_diag.py): sampled positions of a few steps per
+    # epoch, no extra forward/backward, nothing that reaches the output, the RNGs or the checkpoint selection
+    p.add_argument("--gate-diag-every", type=int, default=0, metavar="N",
+                   help="record ctx gate diagnostics before the first update (CSV epoch 0) and at steps N, 2N, "
+                        "... of each training epoch. One row per epoch and level in "
+                        "results/<task>/<stem>_gate_diag.csv. 0 = off (default)")
+    p.add_argument("--gate-diag-pixels", type=int, default=256, metavar="P",
+                   help="positions per image and level (default 256). Task08 reserves a quarter each for "
+                        "Vessel and Tumour. Global metrics use only uniform draws. All positions if P >= H*W")
     p.add_argument("--skip-test", action="store_true")
     p.add_argument("--skip-existing", action="store_true")   # skip a point whose scores json already exists
     p.add_argument("--keep-static", action="store_true")   # keep the perturbed static dir (default: delete after eval)
@@ -922,6 +950,26 @@ def main():
         p.error("--morph-attn-src cross cannot be combined with --morph-attn-warm > 0: the warm init "
                 "pairs hat channel c with skip channel c, which is meaningless when the hats come from "
                 "the decoder. Use the default identity init (--morph-attn-warm 0)")
+    # ctx: refused unless it really builds the morph-attention net with the ctx gates (checked before any data)
+    if args.morph_attn_src == "ctx":
+        if not args.morph_attn:
+            p.error("--morph-attn-src ctx needs --morph-attn (without it no gate is built)")
+        if args.morph_unet is None:
+            p.error("--morph-attn-src ctx needs --morph-unet (e.g. --morph-unet none): without it the plain "
+                    "U-Net is built and the gates are ignored")
+        if args.lin_attn:
+            p.error("--morph-attn-src ctx cannot be combined with --lin-attn, which builds the linear-attention "
+                    "net instead")
+        if args.morph_attn_warm != 0:
+            p.error("--morph-attn-src ctx has no warm start (its identity init comes from the zero psi); "
+                    "use --morph-attn-warm 0")
+    if args.gate_diag_every < 0:
+        p.error(f"--gate-diag-every must be >= 0 (0 = off), got {args.gate_diag_every}")
+    if args.gate_diag_pixels <= 0:
+        p.error(f"--gate-diag-pixels must be > 0, got {args.gate_diag_pixels}")
+    if args.gate_diag_every > 0 and not (args.morph_attn and args.morph_attn_src == "ctx"):
+        p.error("--gate-diag-every records the training diagnostics of the ctx gates; it needs "
+                "--morph-attn --morph-attn-src ctx")
     # ReLU runs write to a *_relu tag so the LeakyReLU checkpoints/scores are never overwritten
     if args.morph_relu and not args.tag.endswith("_relu"):
         args.tag += "_relu"
@@ -1083,6 +1131,7 @@ def main():
                          (f"attn_k={'/'.join(map(str, args.morph_attn_k))}", args.morph_attn),
                          (f"attn_pad={args.morph_attn_pad}", args.morph_attn),
                          (f"src={args.morph_attn_src}", args.morph_attn),
+                         ("F=C", args.morph_attn and args.morph_attn_src == "ctx"),   # hidden width of ctx
                          ("attn_reflect=off", args.morph_attn and args.morph_attn_reflect == "off"),
                          (f"fs={args.fs}", args.fs != 64),
                          (f"impl={args.morph_impl}", args.morph_impl != "fast")] if on)
@@ -1135,6 +1184,7 @@ def main():
         t0, val_curve = time.time(), []   # wall-clock + (epoch, fg_dice) learning curve for summary
         other_metric = "case" if args.val_metric == "global" else "global"
         other_curve = []                  # (epoch, fg_dice) of the metric not used for selection
+        resumed = False
         # resume from the full-state last.pth (model + optim + scheduler + counters)
         if args.resume and os.path.exists(last_path):
             ck = torch.load(last_path, map_location=device)
@@ -1150,6 +1200,7 @@ def main():
                 best_dice, best_epoch = ck["best_val"], ck.get("best_epoch", 0)
                 val_curve = ck.get("val_curve", [])   # restore learning curve
                 other_curve = ck.get(f"val_curve_{other_metric}", [])
+                resumed = True
                 print(f"resumed from epoch {ck['epoch']} (best fg-Dice={best_dice:.4f} @ ep {best_epoch}, "
                       f"{start_epoch - 1 - best_epoch}/{args.patience} epochs stale)")
         # loader workers seeded from the run seed and the start epoch: arms with the same seed get the
@@ -1170,7 +1221,24 @@ def main():
         grad_log = {"rows": [], "pre_norm": None} if args.grad_log else None
         if grad_log is not None:
             print(f"  logging the gradient norm before clipping, every step -> {args.grad_log}")
-        for epoch in range(start_epoch, args.epochs + 1):
+        gate_diag = None
+        if args.gate_diag_every > 0:
+            from utilities.gate_train_diag import GateTrainDiag
+            diag_path = os.path.join(results_dir, f"{stem}_gate_diag.csv")
+            gate_diag = GateTrainDiag(model, every=args.gate_diag_every, pixels=args.gate_diag_pixels,
+                                      seed=args.seed, fold=args.fold, csv_path=diag_path)
+            print(f"  gate diagnostics (src=ctx, F=C): every {args.gate_diag_every} training steps, "
+                  f"{args.gate_diag_pixels} positions per image and level, levels {','.join(gate_diag.levels)} "
+                  f"-> {diag_path}")
+            gate_diag.prepare_csv(resumed=resumed, start_epoch=start_epoch)
+        # A job can be interrupted between the final checkpoint and test scoring.
+        completed = start_epoch - 1
+        stopped = resumed and args.patience and completed - best_epoch >= args.patience
+        final_epoch = completed if stopped else args.epochs
+        if resumed and completed >= final_epoch:
+            print(f"  training already finished at epoch {completed}, reusing the checkpoint")
+        epoch = completed
+        for epoch in range(start_epoch, final_epoch + 1):
             if anneal_beta:
                 frac = (epoch - 1) / max(args.epochs - 1, 1)
                 cur_beta = args.morph_beta * (args.morph_beta_final / args.morph_beta) ** frac
@@ -1178,8 +1246,10 @@ def main():
             cuda = device.type == "cuda"
             if cuda:
                 torch.cuda.reset_peak_memory_stats(device)
+            if gate_diag is not None:
+                gate_diag.begin_epoch(epoch)
             tr = run_epoch(model, train_loader, device, dice_loss, ce_loss, optimizer, morph_loss,
-                           grad_clip=args.grad_clip, grad_log=grad_log)
+                           grad_clip=args.grad_clip, grad_log=grad_log, gate_diag=gate_diag)
             if grad_log is not None:
                 write_grad_log(grad_log, args.grad_log, epoch, args.grad_clip)
             vram = f"  vram train={_vram(device)}" if cuda else ""
@@ -1209,6 +1279,10 @@ def main():
                 print("  SE |Δ|: " + " ".join(f"{d:.3f}" for d in deltas)
                       + "   |SE|: " + " ".join(f"{v:.3f}" for v in norms)
                       + (f"   beta={cur_beta:.1f}" if anneal_beta else ""))
+            if gate_diag is not None:
+                # CSV rows of this epoch (atomic rewrite) + one summary line; before last.pth, so a resume
+                # repeats this epoch and replaces its rows
+                gate_diag.end_epoch(epoch, beta=cur_beta)
             if do_val:
                 if vd > best_dice:
                     best_dice, best_epoch = vd, epoch
@@ -1227,6 +1301,8 @@ def main():
                 print(f"early stop: no val fg-Dice improvement for {epoch - best_epoch} epochs "
                       f"(best fg-Dice={best_dice:.4f} @ ep {best_epoch})")
                 break
+        if gate_diag is not None:
+            gate_diag.close()   # remove the hooks: the test evaluation runs without them
 
         # per run training summary, convergence and cost (--compare)
         elapsed = time.time() - t0
@@ -1243,11 +1319,17 @@ def main():
                    "updates": epoch * epoch_len, "patches": epoch * epoch_len * args.batch_size,
                    "params_total": total, "params_frontend": front, "val_metric": args.val_metric,
                    "val_curve": val_curve, f"val_curve_{other_metric}": other_curve}
-        with open(os.path.join(results_dir, f"{stem}_train.json"), "w") as f:
-            json.dump(summary, f, indent=2)
-        print(f"[{stem}] trained {epoch} ep in {elapsed / 60:.1f} min "
-              f"({summary['sec_per_epoch']:.1f}s/ep) | best fg-Dice {best_dice:.4f} @ ep{best_epoch} "
-              f"(90% @ ep{ep_to_thr}) | {total / 1e6:.2f}M params (front-end {front})")
+        summary_path = os.path.join(results_dir, f"{stem}_train.json")
+        if epoch == completed and not os.path.exists(summary_path):
+            # The interruption preceded the summary. Scoring time cannot stand in for training time.
+            summary["seconds"] = summary["sec_per_epoch"] = None
+        if epoch > completed or not os.path.exists(summary_path):
+            with open(summary_path, "w") as f:
+                json.dump(summary, f, indent=2)
+        if epoch > completed:
+            print(f"[{stem}] trained {epoch} ep in {elapsed / 60:.1f} min "
+                  f"({summary['sec_per_epoch']:.1f}s/ep) | best fg-Dice {best_dice:.4f} @ ep{best_epoch} "
+                  f"(90% @ ep{ep_to_thr}) | {total / 1e6:.2f}M params (front-end {front})")
     if args.skip_test:
         print(f"[{stem}] --skip-test: no test-set evaluation")
         return

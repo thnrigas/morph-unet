@@ -10,11 +10,15 @@
 #   grid_lin_self     linear attention, query = the skip itself,          gamma0 = 0.5
 #   grid_morph_self   2*sigmoid(W[tophat(x); bothat(x)]) * x, identity init, k = 3
 #   grid_morph_cross  2*sigmoid(W[tophat(g); bothat(g)]) * x, identity init, k = 3 (g = decoder)
+#   grid_morph_ctx    2*sigmoid(psi(relu(W_h[tophat(x); bothat(x)] + W_g g + b))) * x, hidden width F = C,
+#                     psi = 0 at init (identity), k = 3: the Attention-U-Net-style morph cross gate.
+#                     Not in the default set: select it with ARMS, e.g. ARMS="morph_ctx" or
+#                     ARMS="baseline morph_self morph_ctx" (finished runs are skipped)
 #
 # The morph gates use the fixed morphology (neutral border padding, reflected SE): the defaults.
 #
 # Usage (inside tmux, with `conda activate morph-unet`, from anywhere):
-#   bash scripts/attn_grid.sh smoke <gpu-id>    # 3 epochs, fold 0, every arm; Dice-only test
+#   bash scripts/attn_grid.sh smoke <gpu-id>    # 3 epochs, fold 0. ctx runs focused CUDA tests first and skips test-set scoring
 #   bash scripts/attn_grid.sh grid  <gpu-id>    # 5 arms x 5 folds, fold by fold; full metrics
 #   bash scripts/attn_grid.sh status            # which runs are done / partial / missing
 #
@@ -38,7 +42,15 @@
 #   MORPH_NO_CUDA=1  the morph ops use the PyTorch reference instead of the fused CUDA kernels
 #                    (networks/morph_cuda.py). The two agree to ~1e-6 but are not bit-identical: keep
 #                    one backend for all arms of a comparison (each run prints which one it got)
-#   ARMS="baseline morph_self"   run only these arms (names without "grid_"; default: all five)
+#   ARMS="baseline morph_self"   run only these arms (names without "grid_"; default: the first five
+#                    above, i.e. every arm except morph_ctx)
+#   GATE_DIAG_EVERY=50   ctx diagnostics before the first update (epoch 0) and every 50 steps
+#                    (--gate-diag-every; default 0 = off). Passed to the morph_ctx arm only, in smoke and
+#                    grid; not in the tags, since only the logging changes. One row per epoch and level in
+#                    results/<task>/<tag>_f<fold>_gate_diag.csv (utilities/gate_train_diag.py)
+#   GATE_DIAG_PIXELS=256 positions per image and level (Task08: 128 uniform, up to 64 per foreground class)
+#   DRY=1            smoke / grid only print the train_eval.py commands they would run: no GPU check, no
+#                    training, no fold means or comparison
 #   SEED=1           passed as --seed; adds "_s1" to the tags (default: no flag, seed 42, no suffix)
 #   VAL_CASES=0      passed as --val-cases (0 = all validation volumes); adds "_fv" (0) or "_v<N>"
 #                    to the tags (default: no flag, config.py's 15, no suffix)
@@ -60,9 +72,15 @@
 #   -> grid_baseline_s1_fv_f0 ... ; status / fold-means / compare take the same variables.
 #   LAYOUT=axial PATCH=512 BATCH=2 VAL_BATCH=2 ARMS="baseline morph_self" VAL_CASES=2 bash scripts/attn_grid.sh smoke 1
 #   -> smoke_baseline_ax_p512_b2_v2_f0, smoke_morph_self_ax_p512_b2_v2_f0 (VRAM and s/epoch at full slices)
+#   LAYOUT=axial PATCH=512 BATCH=2 VAL_BATCH=2 VAL_CASES=0 VAL_METRIC=case ELASTIC=0 PATIENCE=50 SEED=1 \
+#     ARMS="morph_ctx" GATE_DIAG_EVERY=50 GATE_DIAG_PIXELS=256 bash scripts/attn_grid.sh grid 1
+#   -> grid_morph_ctx_ax_p512_b2_s1_fv_pc_ne_f0 ... with results/<task>/<stem>_gate_diag.csv
 # Before every run the GPU is re-checked (no compute process, < 1 GB in use; FORCE=1 skips this),
 # and the script waits until both the disk and the GPU are free. Inside a run, train_eval.py saves
 # checkpoints atomically and waits while less than 1 GB is free (--min-free-gb).
+# At the end of a grid: the fold means of each arm and a comparison of the arms, written to
+# logs/attn_grid/compare<suffix>.log for the default arm set and to compare<suffix>_<arm>+<arm>.log when
+# ARMS is given, so a run of a subset never overwrites the comparison of another set.
 #
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -70,15 +88,35 @@ cd "$(dirname "$0")/.."
 MODE=${1:-}
 GPU=${2:-}
 FOLDS=(0 1 2 3 4)
-ALL_ARMS=(grid_baseline grid_lin_cross grid_lin_self grid_morph_self grid_morph_cross)
+DEFAULT_ARMS=(grid_baseline grid_lin_cross grid_lin_self grid_morph_self grid_morph_cross)   # ARMS unset
+ALL_ARMS=("${DEFAULT_ARMS[@]}" grid_morph_ctx)                                              # ARMS may name any
+ARMS_GIVEN=0
 if [[ -n "${ARMS:-}" ]]; then
+  ARMS_GIVEN=1
   read -r -a _sel <<< "$ARMS"; ARMS=()
   for a in "${_sel[@]}"; do
     [[ " ${ALL_ARMS[*]} " == *" grid_${a#grid_} "* ]] || { echo "!! unknown arm '$a' (choose from: ${ALL_ARMS[*]#grid_})"; exit 1; }
     ARMS+=("grid_${a#grid_}")
   done
 else
-  ARMS=("${ALL_ARMS[@]}")
+  ARMS=("${DEFAULT_ARMS[@]}")
+fi
+DRY=${DRY:-0}
+# training diagnostics of the ctx gates: off unless GATE_DIAG_EVERY > 0, only for grid_morph_ctx, not in the tag
+GATE_DIAG_EVERY=${GATE_DIAG_EVERY:-0}
+GATE_DIAG_PIXELS=${GATE_DIAG_PIXELS:-256}
+[[ "$GATE_DIAG_EVERY" =~ ^[0-9]+$ ]] \
+  || { echo "!! GATE_DIAG_EVERY must be a whole number >= 0 (0 = off), not '$GATE_DIAG_EVERY'"; exit 1; }
+[[ "$GATE_DIAG_PIXELS" =~ ^[0-9]+$ ]] \
+  || { echo "!! GATE_DIAG_PIXELS must be a whole number > 0, not '$GATE_DIAG_PIXELS'"; exit 1; }
+GATE_DIAG_EVERY=$((10#$GATE_DIAG_EVERY)); GATE_DIAG_PIXELS=$((10#$GATE_DIAG_PIXELS))
+[[ "$GATE_DIAG_PIXELS" -gt 0 ]] || { echo "!! GATE_DIAG_PIXELS must be > 0"; exit 1; }
+DIAG_FLAGS=""
+if [[ "$GATE_DIAG_EVERY" -gt 0 ]]; then
+  DIAG_FLAGS=" --gate-diag-every $GATE_DIAG_EVERY --gate-diag-pixels $GATE_DIAG_PIXELS"
+  DIAG_NOTE="before first update and every $GATE_DIAG_EVERY steps, $GATE_DIAG_PIXELS positions/image/level (morph_ctx only)"
+else
+  DIAG_NOTE="off"
 fi
 # tag suffix and extra flags from LAYOUT / PATCH / BATCH / VAL_BATCH / SEED / VAL_CASES / VAL_METRIC / ELASTIC (empty when
 # unset: the seed-42 grid's tags). config.py reads LAYOUT from the environment itself, and
@@ -114,6 +152,7 @@ flags() {   # train_eval.py flags of an arm
     grid_lin_self)    echo "--morph-unet none --lin-attn --lin-attn-heads 4 --lin-attn-gamma-init 0.5 --lin-attn-src self" ;;
     grid_morph_self)  echo "--morph-unet none --morph-attn --morph-attn-src self" ;;
     grid_morph_cross) echo "--morph-unet none --morph-attn --morph-attn-src cross" ;;
+    grid_morph_ctx)   echo "--morph-unet none --morph-attn --morph-attn-src ctx$DIAG_FLAGS" ;;
   esac
 }
 
@@ -163,31 +202,53 @@ check_gpu() {
     echo "!! GPU $GPU already has ${used} MiB in use (someone else's job?). Pick a free one, or FORCE=1."
     exit 1
   fi
-  export CUDA_VISIBLE_DEVICES="$GPU"
+  export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$GPU"
   export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   python3 -c "import torch, sys; ok = torch.cuda.is_available(); \
 print('torch', torch.__version__, '| CUDA visible:', ok, '|', torch.cuda.get_device_name(0) if ok else '-'); \
 sys.exit(0 if ok else 1)" || { echo "!! torch sees no GPU: is the morph-unet env active?"; exit 1; }
-  # build (first time, cached in ~/.cache/torch_extensions) and report the fused morph CUDA kernels: a
-  # failed build silently falls back to the PyTorch ops, so print which backend the runs will use
-  echo "fused morph CUDA kernels loaded: $(python3 -c 'from networks import morph_cuda; \
-print(morph_cuda.cuda_morph_available())' 2>&1 | tail -n 1)"
+  local fused
+  fused=$(python3 -c 'from networks import morph_cuda; print(morph_cuda.cuda_morph_available())') || exit 1
+  echo "fused morph CUDA kernels loaded: $fused"
+  if [[ " ${ARMS[*]} " == *" grid_morph_ctx "* && "${MORPH_NO_CUDA:-0}" != 1 && "$fused" != True ]]; then
+    echo "!! ctx requires the fused kernels for this comparison. Check the build with python3 networks/morph_cuda.py --verbose"
+    exit 1
+  fi
 }
 
 case "$MODE" in
   smoke)
-    check_gpu
+    [[ "$DRY" == "1" ]] || check_gpu
     echo "############ SMOKE: 3 epochs, fold 0, ${#ARMS[@]} arms  $(date '+%F %T') ############"
-    echo "   tag suffix: '${SUFFIX}' | extra flags:${EXTRA:- none}"
+    echo "   tag suffix: '${SUFFIX}' | extra flags:${EXTRA:- none} | gate diagnostics: ${DIAG_NOTE}"
     SUMMARY=()          # one line per arm, same order as ARMS
+    failed=0
     total=0             # sum of seconds/epoch over the arms that ran
     for ARM in "${ARMS[@]}"; do
       TAG="smoke_${ARM#grid_}${SUFFIX}"; LOG="$LOGS/${TAG}_f0.log"
+      eval_flag=--fast-eval
+      if [[ "$ARM" == grid_morph_ctx ]]; then
+        eval_flag=--skip-test
+        if [[ "${MORPH_NO_CUDA:-0}" != 1 ]]; then
+          checks=(python3 -m pytest -q tests/test_attention_grid.py tests/test_models.py -k ctx)
+          if [[ "$DRY" == "1" ]]; then
+            echo "   DRY: ${checks[*]}"
+          else
+            "${checks[@]}" || exit 1
+          fi
+        fi
+      fi
+      if [[ "$DRY" == "1" ]]; then
+        echo "   DRY: python3 -u train_eval.py --tag $TAG --fold 0$EXTRA $(flags "$ARM")" \
+             "--epochs 3 --val-every 3 $eval_flag > $LOG"
+        continue
+      fi
       echo "== $TAG ($(date '+%T'))"
       python3 -u train_eval.py --tag "$TAG" --fold 0 $EXTRA $(flags "$ARM") \
-          --epochs 3 --val-every 3 --fast-eval > "$LOG" 2>&1
+          --epochs 3 --val-every 3 $eval_flag > "$LOG" 2>&1
       rc=$?
       if [[ $rc -ne 0 ]]; then
+        failed=1
         SUMMARY+=("FAILED (exit $rc), see $LOG")
         echo "   FAILED (exit $rc). Last lines of $LOG:"; tail -n 15 "$LOG" | sed 's/^/   | /'
         continue
@@ -198,6 +259,7 @@ case "$MODE" in
       [[ -n "$sec" ]] && total=$(python3 -c "print($total + $sec)")
       echo "   ok: ${SUMMARY[${#SUMMARY[@]}-1]}"
     done
+    [[ "$DRY" == "1" ]] && { echo "DRY=1: nothing was started"; exit 0; }
     echo
     echo "############ SMOKE SUMMARY ############"
     for i in "${!ARMS[@]}"; do
@@ -207,14 +269,16 @@ case "$MODE" in
     echo "  Time for ONE fold of all arms, per 100 epochs each: $(python3 -c "print(f'{$total*100/3600:.1f} h')")"
     echo "  Full grid (5 folds) at 100 / 200 / 400 epochs per run (early stopping usually ends sooner):"
     python3 -c "t=$total; print('    ' + ' / '.join(f'{t*e*5/3600/24:.1f} days' for e in (100, 200, 400)))"
-    echo "  The smoke runs wrote results/*/smoke_* and $LOGS/smoke_*; delete them when done."
+    echo "  Smoke outputs are in $RESULTS/smoke_* and $LOGS/smoke_*"
+    exit "$failed"
     ;;
 
   grid)
-    check_gpu
+    [[ "$DRY" == "1" ]] || check_gpu
     echo "############ GRID: ${#ARMS[@]} arms x ${#FOLDS[@]} folds, fold by fold  $(date '+%F %T') ############"
     echo "   patience: ${PATIENCE:-config default} | min free disk: ${MIN_FREE_GB} GB | tries per run: ${MAX_TRIES}"
     echo "   arms: ${ARMS[*]} | tag suffix: '${SUFFIX}' | extra flags:${EXTRA:- none}"
+    echo "   gate diagnostics: ${DIAG_NOTE}"
     FAILED=()
     for F in "${FOLDS[@]}"; do
       for ARM in "${ARMS[@]}"; do
@@ -224,12 +288,16 @@ case "$MODE" in
         fi
         nockpt=""
         [[ "${MORPH_NO_CKPT:-0}" == "1" && "$ARM" == grid_morph_* ]] && nockpt="--morph-no-checkpoint"
+        if [[ "$DRY" == "1" ]]; then
+          echo "   DRY: python3 -u train_eval.py --tag $TAG --fold $F --resume ${PATIENCE_FLAG}${EXTRA}" \
+               "${nockpt:+$nockpt }$(flags "$ARM")"
+          continue
+        fi
         for (( try = 1; try <= MAX_TRIES; try++ )); do
           wait_ready
           [[ -f "$RESULTS/${STEM}_last.pth" ]] && note=" (resuming from _last.pth)" || note=""
           echo "############ $STEM$note  try $try/$MAX_TRIES${nockpt:+, no checkpointing}  $(date '+%F %T')"
-          python3 -u train_eval.py --tag "$TAG" --fold "$F" --resume $PATIENCE_FLAG $EXTRA $nockpt $(flags "$ARM") \
-            2>&1 | tee -a "$LOG"
+          python3 -u train_eval.py --tag "$TAG" --fold "$F" --resume $PATIENCE_FLAG $EXTRA $nockpt $(flags "$ARM") 2>&1 | tee -a "$LOG"
           rc=${PIPESTATUS[0]}
           [[ $rc -eq 0 ]] && break
           echo "!!! $STEM failed (exit $rc), see $LOG"
@@ -240,14 +308,25 @@ case "$MODE" in
         fi
       done
     done
+    [[ "$DRY" == "1" ]] && { echo "DRY=1: nothing was started"; exit 0; }
     echo "############ GRID DONE  $(date '+%F %T') ############"
-    [[ ${#FAILED[@]} -gt 0 ]] && echo "!!! failed runs: ${FAILED[*]}  (re-run the same command to retry them)"
+    if [[ ${#FAILED[@]} -gt 0 ]]; then
+      echo "!!! failed runs: ${FAILED[*]} (re-run the same command to retry them)"
+      exit 1  # Never report a partial grid as a five-fold result.
+    fi
     MEANS=()
     for ARM in "${ARMS[@]}"; do
       TAG="${ARM}${SUFFIX}"
-      python3 train_eval.py --fold-mean "$TAG" > "$LOGS/${TAG}_mean.log" 2>&1 && MEANS+=("${TAG}_mean_scores.json")
+      python3 train_eval.py --fold-mean "$TAG" 2>&1 | tee "$LOGS/${TAG}_mean.log" || exit 1
+      MEANS+=("${TAG}_mean_scores.json")
     done
-    [[ ${#MEANS[@]} -gt 0 ]] && python3 train_eval.py --compare "${MEANS[@]}" | tee "$LOGS/compare${SUFFIX}.log"
+    # the default set keeps the old name; an explicit ARMS gets its own file, so a subset never overwrites
+    # the comparison of another set with the same suffix
+    CMP="$LOGS/compare${SUFFIX}.log"
+    [[ "$ARMS_GIVEN" == "1" ]] && CMP="$LOGS/compare${SUFFIX}_$(IFS=+; echo "${ARMS[*]#grid_}").log"
+    if [[ ${#MEANS[@]} -ge 2 ]]; then
+      python3 train_eval.py --compare "${MEANS[@]}" | tee "$CMP" || exit 1
+    fi
     ;;
 
   status)

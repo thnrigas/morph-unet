@@ -107,7 +107,8 @@ any other value places morphology at that capacity `config`.
 | `--morph-attn`, `--morph-attn-warm W` | morphological self-gating on the skips, warm-start strength `W` |
 | `--morph-attn-k K [K K K]` | SE size of the attention top-/bottom-hats (odd; default 3), one for all skips or four for enc1..enc4. Independent of `--morph-k` |
 | `--morph-attn-pad {neutral,zero}` | border handling of the attention morphology (default `neutral`; `zero` reproduces the earlier runs) |
-| `--morph-attn-src {self,cross}` | which feature the attention hats are computed on: the skip (`self`, default) or the upsampled decoder feature (`cross`); the gate always multiplies the skip |
+| `--morph-attn-src {self,cross,ctx}` | what drives the attention gate: the hats of the skip (`self`, default), the hats of the upsampled decoder feature (`cross`), or the hats of the skip and the decoder feature mixed in one hidden 1x1 layer (`ctx`, Attention-U-Net style); the gate always multiplies the skip |
+| `--gate-diag-every N`, `--gate-diag-pixels P` | training diagnostics of the `ctx` gates every N training steps, P sampled positions per image and level (default off / 256), see below |
 | `--morph-attn-reflect {on,off}` | dilation with the reflected SE, so the hats come from true openings/closings (default `on`; `off` reproduces the earlier runs) |
 | `--min-free-gb G` | checkpoints are saved atomically (temp file + rename); a save waits while the results disk has less than `G` GB free (default 1) instead of failing |
 
@@ -214,6 +215,67 @@ is meaningless when the hats come from the decoder, so that combination is refus
 
 ```
 python3 train_eval.py --tag unet_morphcross --fold 0 --morph-unet none --morph-attn --morph-attn-src cross
+```
+
+`--morph-attn-src ctx` lets the decoder context steer how the skip's morphology is used, in the form of the
+additive Attention U-Net gate (Oktay et al., 2018) with a morphological skip term and one gate per channel:
+
+```
+t = W_h [tophat(x); bothat(x)] + W_g g + b        (1x1, 3C -> C, Kaiming init, b = 0)
+gate = 2*sigmoid(psi(relu(t)))                    (psi: 1x1, C -> C, zero init, so gate = 1 at the start)
+out = x * gate
+```
+
+`x` is the skip and `g` the upsampled decoder feature that also goes into the decoder concat. W_h and W_g are one
+convolution over `cat[tophat, bothat, g]`, so its bias is the only `b`. The hidden width is C at every level, so
+a gate has 4C² + 11C parameters with 3x3 hats (1.40 M for the four gates at fs = 64, 32.43 M for the whole
+network, against 31.74 M for `self` and 31.03 M for the baseline). It needs `--morph-attn`, `--morph-unet` and the
+identity init (`--morph-attn-warm 0`). Compared with `self` it changes both the input (the decoder context) and
+the depth of the gate (a hidden ReLU layer); a self-MLP control would be needed to separate the two.
+
+```
+python3 train_eval.py --tag unet_morphctx --fold 0 --morph-unet none --morph-attn --morph-attn-src ctx
+```
+
+**Training diagnostics of the ctx gates** (`utilities/gate_train_diag.py`). With `--gate-diag-every 50
+--gate-diag-pixels 256`, CSV **epoch 0** describes the first training batch before the first update.
+Epochs 1 and later summarise steps 50, 100, 150, 200 and 250 at the default epoch length.
+For Task08 a private RNG draws 128 uniform positions per image and level, plus 64 Vessel and 64 Tumour
+positions when present. Global statistics use only the uniform sample. Background uses its pure background
+subset. Each foreground class samples cells with positive average-pooled mask coverage, with replacement
+only when necessary. A mixed cell can qualify for both classes. Missing classes contribute zero draws.
+If the budget covers the whole map, all positions are measured once. Other tasks keep uniform sampling.
+
+The hook recomputes gate quantities on the sampled features in FP32. Gradients are from the full training loss.
+Training, validation and test sampling are unchanged. Each epoch and level gets one row in
+`results/<task>/<stem>_gate_diag.csv`. The unprefixed `n_positions` counts uniform positions.
+The `background_`, `vessel_` and `tumour_` columns report sampled counts, image counts, mean mask coverage,
+projection RMS, ReLU switching, mean gate, deviation from identity and both deltas. Missing measurements are blank.
+
+| columns | meaning |
+|---|---|
+| `rms_th, rms_bh, rms_g` | RMS of the three inputs |
+| `rms_h_proj, rms_g_proj` | RMS of `W_h [TH; BH]` and `W_g g`, before the bias |
+| `grad_rms_wh, grad_rms_wg, grad_rms_psi` | RMS of the weight gradients before clipping (blank if missing; `n_grad_steps_*` count the valid steps) |
+| `relu_active_frac, relu_switch_g_frac` | fractions of all sampled hidden units that are active or that change state when the decoder term is removed, respectively |
+| `logit_mean, logit_std, gate_mean, gate_std, gate_abs_dev` | statistics of `q = psi(relu(t))` and of the gate (`gate_abs_dev` = mean \|gate - 1\|) |
+| `sat_low_frac, sat_high_frac` | share of gate values below 0.1 / above 1.9 |
+| `delta_decoder, delta_morph` | mean \|gate - gate without W_g g\| and \|gate - gate without W_h [TH; BH]\| (the shared bias kept) |
+
+Compare projection scales with switching and sensitivity. At identity initialisation, zero psi gives
+`gate_mean=1`. Both deltas and both input weight gradients are zero even when decoder input changes ReLU
+states. Use paired Dice to assess segmentation gains. A resume replaces rows for repeated epochs.
+A fresh run backs up an existing CSV. The optional GPU benchmark `python -u tests/bench_gate_diag.py`
+measures recurring overhead, excluding the initial snapshot.
+
+Select `grid_morph_ctx` explicitly. The grid checks the fused kernels and evaluates each fold on the test set.
+Diagnostics apply only to ctx and do not change the tag. An optional separate smoke run performs five
+CUDA tests and three training epochs with validation only.
+
+```
+export LAYOUT=axial PATCH=512 BATCH=2 VAL_BATCH=2 VAL_CASES=0 VAL_METRIC=case ELASTIC=0 PATIENCE=50 SEED=1
+export ARMS=morph_ctx GATE_DIAG_EVERY=50 GATE_DIAG_PIXELS=256
+bash scripts/wait_free_gpu.sh grid
 ```
 
 The hats use a 3x3 structuring element by default. `--morph-attn-k` sets it, either one size for every

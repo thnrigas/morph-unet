@@ -9,7 +9,7 @@
 # Once the grid runs, attn_grid.sh itself waits before each run if the GPU is taken in between.
 #
 # Usage (inside tmux, with `conda activate morph-unet`, from anywhere; every attn_grid.sh variable such
-# as LAYOUT, PATCH, ARMS, ELASTIC passes through unchanged):
+# as LAYOUT, PATCH, ARMS, ELASTIC, GATE_DIAG_EVERY passes through unchanged):
 #   GPUS="1 2 3" LAYOUT=axial ... bash scripts/wait_free_gpu.sh grid
 #   DRY=1 POLL=5 bash scripts/wait_free_gpu.sh grid      # only report which GPU it would take
 #
