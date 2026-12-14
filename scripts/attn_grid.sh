@@ -19,11 +19,12 @@
 #
 # Usage (inside tmux, with `conda activate morph-unet`, from anywhere):
 #   bash scripts/attn_grid.sh smoke <gpu-id>    # 3 epochs, fold 0. ctx runs focused CUDA tests first and skips test-set scoring
+#   bash scripts/attn_grid.sh quick-smoke <gpu-id> # 50 updates, fold 0, validation only
 #   bash scripts/attn_grid.sh grid  <gpu-id>    # 5 arms x 5 folds, fold by fold; full metrics
 #   bash scripts/attn_grid.sh status            # which runs are done / partial / missing
 #
 # <gpu-id> is the nvidia-smi index of ONE free GPU (one GPU per student). The script refuses a GPU
-# that already has more than 1 GB in use; FORCE=1 overrides that check.
+# with a compute process or more than 1 GB in use; FORCE=1 overrides that check.
 #
 # The grid is restartable: a run whose _scores.json exists is skipped, an interrupted run continues
 # from its _last.pth (--resume), and a failed run is retried (up to MAX_TRIES attempts), then
@@ -173,10 +174,11 @@ free_gb() {   # whole GB free on the disk that holds the results
 
 gpu_busy() {   # prints why GPU $GPU is taken (memory in use / compute processes); nothing if free
   [[ "${FORCE:-0}" == "1" ]] && return
-  local used uuid nproc
-  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i "$GPU")
-  uuid=$(nvidia-smi --query-gpu=uuid --format=csv,noheader -i "$GPU")
-  nproc=$(nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader | grep -c "$uuid")
+  local used uuid nproc apps
+  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i "$GPU") || return 1
+  uuid=$(nvidia-smi --query-gpu=uuid --format=csv,noheader -i "$GPU") || return 1
+  apps=$(nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader) || return 1
+  nproc=$(grep -Fxc -- "$uuid" <<< "$apps")
   if [[ "$used" -gt 1000 || "$nproc" -gt 0 ]]; then
     echo "${used} MiB in use, ${nproc} compute process(es)"
   fi
@@ -185,7 +187,8 @@ gpu_busy() {   # prints why GPU $GPU is taken (memory in use / compute processes
 wait_ready() {   # block until the disk has MIN_FREE_GB free and GPU $GPU is free
   local free why
   while :; do
-    free=$(free_gb); why=$(gpu_busy)
+    free=$(free_gb)
+    why=$(gpu_busy) || { echo "!! Could not query GPU $GPU"; exit 1; }
     [[ "$free" -ge "$MIN_FREE_GB" && -z "$why" ]] && return
     echo "   waiting: disk ${free} GB free (need ${MIN_FREE_GB})${why:+; GPU $GPU taken: $why}  $(date '+%F %T')"
     sleep "$POLL"
@@ -194,12 +197,13 @@ wait_ready() {   # block until the disk has MIN_FREE_GB free and GPU $GPU is fre
 
 check_gpu() {
   [[ -n "$GPU" ]] || { echo "!! give a GPU index: bash scripts/attn_grid.sh $MODE <gpu-id>"; exit 1; }
-  local used
-  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i "$GPU") \
-    || { echo "!! nvidia-smi does not know GPU $GPU"; exit 1; }
-  echo "GPU $GPU: $(nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader -i "$GPU")"
-  if [[ "$used" -gt 1000 && "${FORCE:-0}" != "1" ]]; then
-    echo "!! GPU $GPU already has ${used} MiB in use (someone else's job?). Pick a free one, or FORCE=1."
+  local why info
+  info=$(nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader -i "$GPU") \
+    || { echo "!! Could not query GPU $GPU"; exit 1; }
+  why=$(gpu_busy) || { echo "!! Could not query GPU $GPU"; exit 1; }
+  echo "GPU $GPU: $info"
+  if [[ -n "$why" ]]; then
+    echo "!! GPU $GPU is busy ($why)."
     exit 1
   fi
   export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$GPU"
@@ -216,18 +220,70 @@ sys.exit(0 if ok else 1)" || { echo "!! torch sees no GPU: is the morph-unet env
   fi
 }
 
+verify_quick_smoke() {
+  python3 - "$@" <<'PY'
+import csv
+import math
+import re
+import sys
+from pathlib import Path
+
+log, diagnostics, period, steps = sys.argv[1:]
+text = Path(log).read_text()
+metrics = re.search(r"^epoch\s+1/1\s+train=(\S+)\s+val_fgDice=(\S+)", text, re.M)
+if not metrics or not all(math.isfinite(float(value)) for value in metrics.groups()):
+    sys.exit(f"!! Missing or non-finite train loss / validation Dice in {log}")
+if re.search(r"\b(?:CUDA OOM|out of memory)\b", text, re.I):
+    sys.exit(f"!! Out of memory reported in {log}")
+if diagnostics:
+    with open(diagnostics, newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    expected_steps = {"0": 1}
+    if int(steps) >= int(period):
+        expected_steps["1"] = int(steps) // int(period)
+    expected_rows = {(epoch, f"att{level}") for epoch in expected_steps for level in range(1, 5)}
+    if len(rows) != len(expected_rows) or {(r["epoch"], r["level"]) for r in rows} != expected_rows:
+        sys.exit(f"!! Missing or duplicate diagnostic rows in {diagnostics}")
+    for row in rows:
+        required = ["gate_mean", "delta_decoder", "delta_morph", "vessel_n_positions", "tumour_n_positions"]
+        for region in ("vessel", "tumour"):
+            if int(row[f"{region}_n_positions"]) > 0:
+                required.extend(f"{region}_{metric}" for metric in ("gate_mean", "delta_decoder", "delta_morph"))
+        if (int(row["n_steps"]) != expected_steps[row["epoch"]] or int(row["n_positions"]) <= 0
+                or not all(row.get(key) for key in required)
+                or not all(math.isfinite(float(v)) for key, v in row.items() if key != "level" and v)):
+            sys.exit(f"!! Invalid diagnostic counts or values in {diagnostics}")
+        if row["epoch"] == "0" and float(row["gate_mean"]) != 1.0:
+            sys.exit(f"!! Gate is not at identity before the first update in {diagnostics}")
+    print(f"  Diagnostics verified: {diagnostics}")
+print(f"  Finite loss and validation Dice verified: {log}")
+PY
+}
+
 case "$MODE" in
-  smoke)
+  smoke|quick-smoke)
     [[ "$DRY" == "1" ]] || check_gpu
-    echo "############ SMOKE: 3 epochs, fold 0, ${#ARMS[@]} arms  $(date '+%F %T') ############"
+    smoke_prefix=smoke
+    smoke_epochs=3
+    smoke_steps=50
+    smoke_flags=(--epochs 3 --val-every 3)
+    if [[ "$MODE" == "quick-smoke" ]]; then
+      smoke_prefix=smoke_quick
+      smoke_epochs=1
+      smoke_flags=(--epochs 1 --val-every 1 --iters-per-epoch "$smoke_steps")
+      [[ "$DRY" == "1" ]] || wait_ready
+    fi
+    echo "############ $MODE: $smoke_epochs epoch(s), fold 0, ${#ARMS[@]} arms  $(date '+%F %T') ############"
     echo "   tag suffix: '${SUFFIX}' | extra flags:${EXTRA:- none} | gate diagnostics: ${DIAG_NOTE}"
     SUMMARY=()          # one line per arm, same order as ARMS
     failed=0
     total=0             # sum of seconds/epoch over the arms that ran
     for ARM in "${ARMS[@]}"; do
-      TAG="smoke_${ARM#grid_}${SUFFIX}"; LOG="$LOGS/${TAG}_f0.log"
+      TAG="${smoke_prefix}_${ARM#grid_}${SUFFIX}"; LOG="$LOGS/${TAG}_f0.log"
       eval_flag=--fast-eval
-      if [[ "$ARM" == grid_morph_ctx ]]; then
+      if [[ "$MODE" == "quick-smoke" ]]; then
+        eval_flag=--skip-test
+      elif [[ "$ARM" == grid_morph_ctx ]]; then
         eval_flag=--skip-test
         if [[ "${MORPH_NO_CUDA:-0}" != 1 ]]; then
           checks=(python3 -m pytest -q tests/test_attention_grid.py tests/test_models.py -k ctx)
@@ -240,13 +296,21 @@ case "$MODE" in
       fi
       if [[ "$DRY" == "1" ]]; then
         echo "   DRY: python3 -u train_eval.py --tag $TAG --fold 0$EXTRA $(flags "$ARM")" \
-             "--epochs 3 --val-every 3 $eval_flag > $LOG"
+             "${smoke_flags[*]} $eval_flag > $LOG"
         continue
       fi
       echo "== $TAG ($(date '+%T'))"
       python3 -u train_eval.py --tag "$TAG" --fold 0 $EXTRA $(flags "$ARM") \
-          --epochs 3 --val-every 3 $eval_flag > "$LOG" 2>&1
+          "${smoke_flags[@]}" "$eval_flag" > "$LOG" 2>&1
       rc=$?
+      if [[ $rc -eq 0 && "$MODE" == "quick-smoke" ]]; then
+        diag_path=""
+        if [[ "$ARM" == grid_morph_ctx && "$GATE_DIAG_EVERY" -gt 0 ]]; then
+          diag_path="$RESULTS/${TAG}_f0_gate_diag.csv"
+        fi
+        verify_quick_smoke "$LOG" "$diag_path" "$GATE_DIAG_EVERY" "$smoke_steps"
+        rc=$?
+      fi
       if [[ $rc -ne 0 ]]; then
         failed=1
         SUMMARY+=("FAILED (exit $rc), see $LOG")
@@ -260,6 +324,7 @@ case "$MODE" in
       echo "   ok: ${SUMMARY[${#SUMMARY[@]}-1]}"
     done
     [[ "$DRY" == "1" ]] && { echo "DRY=1: nothing was started"; exit 0; }
+    [[ "$MODE" == "quick-smoke" ]] && exit "$failed"
     echo
     echo "############ SMOKE SUMMARY ############"
     for i in "${!ARMS[@]}"; do

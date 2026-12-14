@@ -272,10 +272,14 @@ Select `grid_morph_ctx` explicitly. The grid checks the fused kernels and evalua
 Diagnostics apply only to ctx and do not change the tag. An optional separate smoke run performs five
 CUDA tests and three training epochs with validation only.
 
+Use `smoke-grid` to check two available samples ten minutes apart, run 50 updates and validate on two
+volumes, then launch the grid on the same GPU. The handoff requires a successful smoke, finite loss and
+validation Dice, and valid diagnostic rows when enabled. The grid retains the original validation settings.
+
 ```
 export LAYOUT=axial PATCH=512 BATCH=2 VAL_BATCH=2 VAL_CASES=0 VAL_METRIC=case ELASTIC=0 PATIENCE=50 SEED=1
 export ARMS=morph_ctx GATE_DIAG_EVERY=50 GATE_DIAG_PIXELS=256
-bash scripts/wait_free_gpu.sh grid
+GPUS="1 2 3" POLL=600 NEED=2 bash scripts/wait_free_gpu.sh smoke-grid
 ```
 
 The hats use a 3x3 structuring element by default. `--morph-attn-k` sets it, either one size for every

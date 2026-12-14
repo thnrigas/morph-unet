@@ -11,6 +11,8 @@
 # Usage (inside tmux, with `conda activate morph-unet`, from anywhere; every attn_grid.sh variable such
 # as LAYOUT, PATCH, ARMS, ELASTIC, GATE_DIAG_EVERY passes through unchanged):
 #   GPUS="1 2 3" LAYOUT=axial ... bash scripts/wait_free_gpu.sh grid
+#   GPUS="1 2 3" POLL=600 NEED=2 bash scripts/wait_free_gpu.sh smoke-grid
+#   smoke-grid runs a short smoke on the selected GPU, then starts the grid there if it passes.
 #   DRY=1 POLL=5 bash scripts/wait_free_gpu.sh grid      # only report which GPU it would take
 #
 # Settings (environment variables):
@@ -25,7 +27,7 @@
 #
 set -u
 MODE=${1:-}
-if [[ "$MODE" != "grid" && "$MODE" != "smoke" ]]; then
+if [[ "$MODE" != "grid" && "$MODE" != "smoke" && "$MODE" != "smoke-grid" ]]; then
   awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"   # the header comment
   exit 1
 fi
@@ -62,8 +64,16 @@ while :; do
   done
   echo "$(date '+%F %T')$report"
   if [[ -n "$pick" ]]; then
-    echo ">> GPU $pick was free at $NEED checks in a row: bash scripts/attn_grid.sh $MODE $pick"
+    echo ">> Selected GPU $pick for $MODE after $NEED free checks in a row."
     [[ "${DRY:-0}" == "1" ]] && exit 0
+    if [[ "$MODE" == "smoke-grid" ]]; then
+      if ! VAL_CASES=2 bash scripts/attn_grid.sh quick-smoke "$pick"; then
+        echo "!! Quick smoke failed. The grid was not started."
+        exit 1
+      fi
+      echo ">> Quick smoke passed. Starting the grid on GPU $pick."
+      exec bash scripts/attn_grid.sh grid "$pick"
+    fi
     exec bash scripts/attn_grid.sh "$MODE" "$pick"
   fi
   sleep "$POLL"
