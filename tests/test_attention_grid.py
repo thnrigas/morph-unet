@@ -49,7 +49,8 @@ def test_grey_morph_neutral_large_beta(dev, beta):
 
 class Gate(torch.nn.Module):
     """MorphAttentionGate on (skip, decoder feature) packed along channels, so compare_module can drive it
-    (self, cross and ctx; for ctx the first layer starts Kaiming-random and randomize_gates moves psi off zero)."""
+    (self, cross, ctx and ctx_lin; for ctx the first layer starts Kaiming-random and randomize_gates moves psi off
+    zero; for ctx_lin randomize_gates fills the single 3C -> C conv)."""
 
     def __init__(self, c, source):
         super().__init__()
@@ -60,7 +61,7 @@ class Gate(torch.nn.Module):
         return self.gate(x, g)
 
 
-@pytest.mark.parametrize("source", ["self", "cross", "ctx"])   # ctx: randomize_gates also moves psi off zero
+@pytest.mark.parametrize("source", ["self", "cross", "ctx", "ctx_lin"])   # ctx: randomize_gates also moves psi off zero
 def test_attention_gate_source(dev, source):
     torch.manual_seed(1)
     xg = torch.randn(2, 16, 33, 41, device=dev)
@@ -81,7 +82,7 @@ def test_gradcheck_neutral(dev, op):
     assert torch.autograd.gradcheck(fn, (x, se), **GC)
 
 
-@pytest.mark.parametrize("src", ["self", "cross", "ctx"])
+@pytest.mark.parametrize("src", ["self", "cross", "ctx", "ctx_lin"])
 @pytest.mark.parametrize("beta", [10.0, 30.0], ids=["beta10", "beta30"])
 def test_grid_model_fp64(dev, src, beta):
     """The grid's morph arm (residual U-Net + neutral/reflected morph gates) in float64: CUDA == reference."""

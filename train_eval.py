@@ -827,12 +827,14 @@ def main():
                    help="border handling of the gate morphology: 'neutral' = -inf/+inf (the max/min "
                         "identity) with a log-mean-exp, no border rim; 'zero' = the original zero "
                         "padding, needed to reproduce or re-evaluate the earlier unet_morphattn* runs")
-    p.add_argument("--morph-attn-src", choices=["self", "cross", "ctx"], default="self",
+    p.add_argument("--morph-attn-src", choices=["self", "cross", "ctx", "ctx_lin"], default="self",
                    help="what drives the gate: 'self' = the top-/bottom-hats of the skip, 'cross' = the hats of "
                         "the upsampled decoder feature, 'ctx' = the hats of the skip and the decoder feature g "
                         "mixed in one hidden 1x1 layer of width C, 2*sigmoid(psi(relu(W_h[TH;BH] + W_g g + b))) "
-                        "(Attention U-Net style, identity init through a zero psi). The gate always multiplies "
-                        "the skip. 'cross' and 'ctx' require --morph-attn-warm 0; 'ctx' also --morph-attn and "
+                        "(Attention U-Net style, identity init through a zero psi), 'ctx_lin' = the same inputs "
+                        "without the hidden layer, 2*sigmoid(W_h[TH;BH] + W_g g + b), i.e. the self gate plus a "
+                        "zero-initialised decoder term. The gate always multiplies the skip. 'cross', 'ctx' and "
+                        "'ctx_lin' require --morph-attn-warm 0; 'ctx' and 'ctx_lin' also --morph-attn and "
                         "--morph-unet")
     p.add_argument("--morph-attn-reflect", choices=["on", "off"], default="on",
                    help="'on' = dilation uses the reflected SE (the adjoint of the erosion), so the hats "
@@ -914,11 +916,11 @@ def main():
     # diagnostics: per-step gradient norm before clipping (CSV + a summary line per epoch), and stopping
     # after training without the test-set evaluation; neither changes the training itself
     p.add_argument("--grad-log", metavar="CSV", default=None)
-    # training diagnostics of the ctx gates (utilities/gate_train_diag.py): sampled positions of a few steps per
-    # epoch, no extra forward/backward, nothing that reaches the output, the RNGs or the checkpoint selection
+    # training diagnostics of the ctx / ctx_lin gates (utilities/gate_train_diag.py): sampled positions of a few
+    # steps per epoch, no extra forward/backward, nothing that reaches the output, the RNGs or the checkpoint selection
     p.add_argument("--gate-diag-every", type=int, default=0, metavar="N",
-                   help="record ctx gate diagnostics before the first update (CSV epoch 0) and at steps N, 2N, "
-                        "... of each training epoch. One row per epoch and level in "
+                   help="record ctx / ctx_lin gate diagnostics before the first update (CSV epoch 0) and at steps "
+                        "N, 2N, ... of each training epoch. One row per epoch and level in "
                         "results/<task>/<stem>_gate_diag.csv. 0 = off (default)")
     p.add_argument("--gate-diag-pixels", type=int, default=256, metavar="P",
                    help="positions per image and level (default 256). Task08 reserves a quarter each for "
@@ -950,26 +952,27 @@ def main():
         p.error("--morph-attn-src cross cannot be combined with --morph-attn-warm > 0: the warm init "
                 "pairs hat channel c with skip channel c, which is meaningless when the hats come from "
                 "the decoder. Use the default identity init (--morph-attn-warm 0)")
-    # ctx: refused unless it really builds the morph-attention net with the ctx gates (checked before any data)
-    if args.morph_attn_src == "ctx":
+    # ctx / ctx_lin: refused unless it really builds the morph-attention net with those gates (checked before any data)
+    src = args.morph_attn_src
+    if src in ("ctx", "ctx_lin"):
         if not args.morph_attn:
-            p.error("--morph-attn-src ctx needs --morph-attn (without it no gate is built)")
+            p.error(f"--morph-attn-src {src} needs --morph-attn (without it no gate is built)")
         if args.morph_unet is None:
-            p.error("--morph-attn-src ctx needs --morph-unet (e.g. --morph-unet none): without it the plain "
+            p.error(f"--morph-attn-src {src} needs --morph-unet (e.g. --morph-unet none): without it the plain "
                     "U-Net is built and the gates are ignored")
         if args.lin_attn:
-            p.error("--morph-attn-src ctx cannot be combined with --lin-attn, which builds the linear-attention "
+            p.error(f"--morph-attn-src {src} cannot be combined with --lin-attn, which builds the linear-attention "
                     "net instead")
         if args.morph_attn_warm != 0:
-            p.error("--morph-attn-src ctx has no warm start (its identity init comes from the zero psi); "
-                    "use --morph-attn-warm 0")
+            p.error(f"--morph-attn-src {src} has no warm start (its identity init comes from a zero "
+                    f"{'psi' if src == 'ctx' else 'conv'}); use --morph-attn-warm 0")
     if args.gate_diag_every < 0:
         p.error(f"--gate-diag-every must be >= 0 (0 = off), got {args.gate_diag_every}")
     if args.gate_diag_pixels <= 0:
         p.error(f"--gate-diag-pixels must be > 0, got {args.gate_diag_pixels}")
-    if args.gate_diag_every > 0 and not (args.morph_attn and args.morph_attn_src == "ctx"):
-        p.error("--gate-diag-every records the training diagnostics of the ctx gates; it needs "
-                "--morph-attn --morph-attn-src ctx")
+    if args.gate_diag_every > 0 and not (args.morph_attn and src in ("ctx", "ctx_lin")):
+        p.error("--gate-diag-every records the training diagnostics of the ctx / ctx_lin gates; it needs "
+                "--morph-attn --morph-attn-src ctx (or ctx_lin)")
     # ReLU runs write to a *_relu tag so the LeakyReLU checkpoints/scores are never overwritten
     if args.morph_relu and not args.tag.endswith("_relu"):
         args.tag += "_relu"
@@ -1227,7 +1230,8 @@ def main():
             diag_path = os.path.join(results_dir, f"{stem}_gate_diag.csv")
             gate_diag = GateTrainDiag(model, every=args.gate_diag_every, pixels=args.gate_diag_pixels,
                                       seed=args.seed, fold=args.fold, csv_path=diag_path)
-            print(f"  gate diagnostics (src=ctx, F=C): every {args.gate_diag_every} training steps, "
+            print(f"  gate diagnostics (src={args.morph_attn_src}{', F=C' if args.morph_attn_src == 'ctx' else ''}): "
+                  f"every {args.gate_diag_every} training steps, "
                   f"{args.gate_diag_pixels} positions per image and level, levels {','.join(gate_diag.levels)} "
                   f"-> {diag_path}")
             gate_diag.prepare_csv(resumed=resumed, start_epoch=start_epoch)

@@ -107,8 +107,8 @@ any other value places morphology at that capacity `config`.
 | `--morph-attn`, `--morph-attn-warm W` | morphological self-gating on the skips, warm-start strength `W` |
 | `--morph-attn-k K [K K K]` | SE size of the attention top-/bottom-hats (odd; default 3), one for all skips or four for enc1..enc4. Independent of `--morph-k` |
 | `--morph-attn-pad {neutral,zero}` | border handling of the attention morphology (default `neutral`; `zero` reproduces the earlier runs) |
-| `--morph-attn-src {self,cross,ctx}` | what drives the attention gate: the hats of the skip (`self`, default), the hats of the upsampled decoder feature (`cross`), or the hats of the skip and the decoder feature mixed in one hidden 1x1 layer (`ctx`, Attention-U-Net style); the gate always multiplies the skip |
-| `--gate-diag-every N`, `--gate-diag-pixels P` | training diagnostics of the `ctx` gates every N training steps, P sampled positions per image and level (default off / 256), see below |
+| `--morph-attn-src {self,cross,ctx,ctx_lin}` | what drives the attention gate: the hats of the skip (`self`, default), the hats of the upsampled decoder feature (`cross`), the hats of the skip and the decoder feature mixed in one hidden 1x1 layer (`ctx`, Attention-U-Net style), or the same two inputs in the self gate's single conv (`ctx_lin`); the gate always multiplies the skip |
+| `--gate-diag-every N`, `--gate-diag-pixels P` | training diagnostics of the `ctx` / `ctx_lin` gates every N training steps, P sampled positions per image and level (default off / 256), see below |
 | `--morph-attn-reflect {on,off}` | dilation with the reflected SE, so the hats come from true openings/closings (default `on`; `off` reproduces the earlier runs) |
 | `--min-free-gb G` | checkpoints are saved atomically (temp file + rename); a save waits while the results disk has less than `G` GB free (default 1) instead of failing |
 
@@ -237,6 +237,18 @@ the depth of the gate (a hidden ReLU layer); a self-MLP control would be needed 
 python3 train_eval.py --tag unet_morphctx --fold 0 --morph-unet none --morph-attn --morph-attn-src ctx
 ```
 
+`--morph-attn-src ctx_lin` is ctx without the hidden layer: the self gate whose single 1x1 conv also reads the
+decoder feature, `gate = 2*sigmoid(W_h [tophat(x); bothat(x)] + W_g g + b)`, one conv over `cat[tophat, bothat, g]`
+(3C -> C), all zero at init. With `W_g = 0` it is exactly the self gate, so ctx_lin vs self isolates the decoder
+term, and ctx_lin vs ctx isolates the hidden layer. A gate has 3C² + 10C parameters (1.05 M for the four gates at
+fs = 64, 32.08 M for the whole network). Same requirements as ctx (`--morph-attn`, `--morph-unet`,
+`--morph-attn-warm 0`); the training diagnostics below apply to it too, with the ReLU and psi columns left blank.
+Its arm is `grid_morph_ctxlin`.
+
+```
+python3 train_eval.py --tag unet_morphctxlin --fold 0 --morph-unet none --morph-attn --morph-attn-src ctx_lin
+```
+
 **Training diagnostics of the ctx gates** (`utilities/gate_train_diag.py`). With `--gate-diag-every 50
 --gate-diag-pixels 256`, CSV **epoch 0** describes the first training batch before the first update.
 Epochs 1 and later summarise steps 50, 100, 150, 200 and 250 at the default epoch length.
@@ -257,8 +269,8 @@ projection RMS, ReLU switching, mean gate, deviation from identity and both delt
 | `rms_th, rms_bh, rms_g` | RMS of the three inputs |
 | `rms_h_proj, rms_g_proj` | RMS of `W_h [TH; BH]` and `W_g g`, before the bias |
 | `grad_rms_wh, grad_rms_wg, grad_rms_psi` | RMS of the weight gradients before clipping (blank if missing; `n_grad_steps_*` count the valid steps) |
-| `relu_active_frac, relu_switch_g_frac` | fractions of all sampled hidden units that are active or that change state when the decoder term is removed, respectively |
-| `logit_mean, logit_std, gate_mean, gate_std, gate_abs_dev` | statistics of `q = psi(relu(t))` and of the gate (`gate_abs_dev` = mean \|gate - 1\|) |
+| `relu_active_frac, relu_switch_g_frac` | fractions of all sampled hidden units that are active or that change state when the decoder term is removed, respectively (blank for ctx_lin) |
+| `logit_mean, logit_std, gate_mean, gate_std, gate_abs_dev` | statistics of `q = psi(relu(t))` (for ctx_lin `q = t`) and of the gate (`gate_abs_dev` = mean \|gate - 1\|) |
 | `sat_low_frac, sat_high_frac` | share of gate values below 0.1 / above 1.9 |
 | `delta_decoder, delta_morph` | mean \|gate - gate without W_g g\| and \|gate - gate without W_h [TH; BH]\| (the shared bias kept) |
 
@@ -268,9 +280,11 @@ states. Use paired Dice to assess segmentation gains. A resume replaces rows for
 A fresh run backs up an existing CSV. The optional GPU benchmark `python -u tests/bench_gate_diag.py`
 measures recurring overhead, excluding the initial snapshot.
 
-Select `grid_morph_ctx` explicitly. The grid checks the fused kernels and evaluates each fold on the test set.
-Diagnostics apply only to ctx and do not change the tag. An optional separate smoke run performs five
-CUDA tests and three training epochs with validation only.
+Select `grid_morph_ctx` or `grid_morph_ctxlin` explicitly. The grid checks the fused kernels and evaluates each
+fold on the test set. Diagnostics apply only to these two arms and do not change the tag. An optional separate
+smoke run performs the five CUDA tests of that gate and three training epochs with validation only.
+For ctx_lin, `ARMS="baseline morph_self morph_ctxlin"` also writes the comparison at the end (finished runs are
+skipped).
 
 Use `smoke-grid` to check two available samples ten minutes apart, run 50 updates and validate on two
 volumes, then launch the grid on the same GPU. The handoff requires a successful smoke, finite loss and

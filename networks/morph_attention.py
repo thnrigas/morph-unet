@@ -150,23 +150,28 @@ class GreyMorph2d(nn.Module):
 #             relu) with a zero bias. psi keeps the name `gate` (C -> C here, 2C -> C in self/cross)
 #             and starts at zero, so gate = 1 at init (output = x), the identity start of the other
 #             arms. 4C^2 + 11C parameters per gate with k = 3 (self: 2C^2 + 10C).
+#   "ctx_lin" - ctx without the hidden layer: the self gate plus a linear decoder term,
+#                 gate = 2*sigmoid(W_h [tophat(x); bothat(x)] + W_g g + b),
+#             one 1x1 conv `gate` (3C -> C) over cat[tophat, bothat, g] (input channels 0..2C-1 are
+#             W_h, 2C..3C-1 are W_g), all zero at init like self. With W_g = 0 it IS the self gate, so
+#             ctx_lin vs self differs only by the decoder term. 3C^2 + 10C parameters per gate (k = 3).
 # The warm init is refused for "cross": it pairs hat channel c with skip channel c, which is only
 # meaningful when both come from the same tensor (self); for cross it is an arbitrary pairing.
-# "ctx" has no warm start (its identity comes from the zero psi), so it takes warm = 0 only.
+# "ctx" and "ctx_lin" have no warm start (identity from a zero psi / a zero conv), so they take warm = 0.
 #
 class MorphAttentionGate(nn.Module):
 
     def __init__(self, channels, k=3, beta=10.0, warm=0.0, pad="neutral", reflect=True, source="self"):
         super().__init__()
-        if source not in ("self", "cross", "ctx"):
-            raise ValueError("source must be 'self', 'cross' or 'ctx'")
+        if source not in ("self", "cross", "ctx", "ctx_lin"):
+            raise ValueError("source must be 'self', 'cross', 'ctx' or 'ctx_lin'")
         if source == "cross" and warm > 0:
             raise ValueError("the warm init pairs hat channel c with skip channel c, which has no meaning "
                              "when the hats come from the decoder; use warm=0 (2*sigmoid, identity init) "
                              "with source='cross'")
-        if source == "ctx" and warm != 0:
-            raise ValueError("source='ctx' has no warm start: its identity init comes from the zero psi; "
-                             "use warm=0")
+        if source in ("ctx", "ctx_lin") and warm != 0:
+            raise ValueError(f"source='{source}' has no warm start: its identity init comes from a zero "
+                             f"{'psi' if source == 'ctx' else 'conv'}; use warm=0")
         self.use_ckpt = True                       # toggled by MorphUNet.set_checkpointing
         self.source = source
         self.morph = GreyMorph2d(channels, k=k, beta=beta, pad=pad, reflect=reflect)
@@ -176,6 +181,12 @@ class MorphAttentionGate(nn.Module):
             nn.init.kaiming_normal_(self.ctx_in.weight, mode="fan_in", nonlinearity="relu")
             nn.init.zeros_(self.ctx_in.bias)
             nn.init.zeros_(self.gate.weight)                     # gate = 2*sigmoid(0) = 1 at init
+            nn.init.zeros_(self.gate.bias)
+            self.warm = 0.0
+            return
+        if source == "ctx_lin":
+            self.gate = nn.Conv2d(3 * channels, channels, 1)     # [W_h | W_g] and b, straight into 2*sigmoid
+            nn.init.zeros_(self.gate.weight)                     # the self gate's identity start
             nn.init.zeros_(self.gate.bias)
             self.warm = 0.0
             return
@@ -206,6 +217,11 @@ class MorphAttentionGate(nn.Module):
             tophat, bothat = self.morph.tophat_bothat(x)
             t = self.ctx_in(torch.cat([tophat, bothat, g], dim=1))
             return x * (2.0 * torch.sigmoid(self.gate(torch.relu(t))))
+        if self.source == "ctx_lin":
+            # the self gate with the decoder feature as extra input channels of its one conv; the diagnostics
+            # hook the input of `gate`, so keep the triple concat as that conv's input
+            tophat, bothat = self.morph.tophat_bothat(x)
+            return x * (2.0 * torch.sigmoid(self.gate(torch.cat([tophat, bothat, g], dim=1))))
         s = g if self.source == "cross" else x     # the feature whose morphology drives the gate
         tophat, bothat = self.morph.tophat_bothat(s)   # bright / dark thin structures
         z = self.gate(torch.cat([tophat, bothat], dim=1))
@@ -216,14 +232,14 @@ class MorphAttentionGate(nn.Module):
         return x * gate
 
     def forward(self, x, g=None):
-        # x: the encoder skip (gated); g: the upsampled decoder feature (needed for "cross" and "ctx")
+        # x: the encoder skip (gated); g: the upsampled decoder feature (needed for "cross", "ctx", "ctx_lin")
         if self.source == "cross" and g is None:
             raise ValueError("source='cross' needs the decoder feature g")
-        if self.source == "ctx":
+        if self.source in ("ctx", "ctx_lin"):
             if g is None:
-                raise ValueError("source='ctx' needs the decoder feature g")
+                raise ValueError(f"source='{self.source}' needs the decoder feature g")
             if g.shape != x.shape:
-                raise ValueError(f"source='ctx' needs g with the skip's shape: x {tuple(x.shape)}, "
+                raise ValueError(f"source='{self.source}' needs g with the skip's shape: x {tuple(x.shape)}, "
                                  f"g {tuple(g.shape)}")
         # 4 unfolds (open=2, close=2) on the full skip -> checkpoint in training to keep memory flat,
         # unless the fused CUDA kernels are active (no unfold buffers; MORPH_FORCE_CKPT=1 forces it)
@@ -243,8 +259,9 @@ class MorphAttentionGate(nn.Module):
 #            Only the gates; the backbone's morphological layers keep their own padding.
 # attn_reflect : adjoint dilation (reflected SE), so the hats come from true openings/closings
 #                (see GreyMorph2d). False reproduces the earlier runs.
-# attn_src : "self" (hats of the skip), "cross" (hats of the upsampled decoder feature) or "ctx"
-#            (hats of the skip and the decoder feature in one hidden layer), see MorphAttentionGate.
+# attn_src : "self" (hats of the skip), "cross" (hats of the upsampled decoder feature), "ctx"
+#            (hats of the skip and the decoder feature in one hidden layer) or "ctx_lin" (the same two
+#            inputs in the self gate's single conv), see MorphAttentionGate.
 #            The gate always multiplies the skip; the decoder feature it reads is the same tensor
 #            that goes into the decoder concat.
 #

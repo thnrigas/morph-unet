@@ -14,6 +14,9 @@
 #                     psi = 0 at init (identity), k = 3: the Attention-U-Net-style morph cross gate.
 #                     Not in the default set: select it with ARMS, e.g. ARMS="morph_ctx" or
 #                     ARMS="baseline morph_self morph_ctx" (finished runs are skipped)
+#   grid_morph_ctxlin 2*sigmoid(W_h[tophat(x); bothat(x)] + W_g g + b) * x, one 1x1 conv, zero at init, k = 3:
+#                     morph_self plus a linear decoder term (ctx without the hidden layer). Also selected
+#                     only with ARMS, e.g. ARMS="baseline morph_self morph_ctxlin"
 #
 # The morph gates use the fixed morphology (neutral border padding, reflected SE): the defaults.
 #
@@ -44,9 +47,9 @@
 #                    (networks/morph_cuda.py). The two agree to ~1e-6 but are not bit-identical: keep
 #                    one backend for all arms of a comparison (each run prints which one it got)
 #   ARMS="baseline morph_self"   run only these arms (names without "grid_"; default: the first five
-#                    above, i.e. every arm except morph_ctx)
+#                    above, i.e. every arm except morph_ctx and morph_ctxlin)
 #   GATE_DIAG_EVERY=50   ctx diagnostics before the first update (epoch 0) and every 50 steps
-#                    (--gate-diag-every; default 0 = off). Passed to the morph_ctx arm only, in smoke and
+#                    (--gate-diag-every; default 0 = off). Passed to morph_ctx and morph_ctxlin only, in smoke and
 #                    grid; not in the tags, since only the logging changes. One row per epoch and level in
 #                    results/<task>/<tag>_f<fold>_gate_diag.csv (utilities/gate_train_diag.py)
 #   GATE_DIAG_PIXELS=256 positions per image and level (Task08: 128 uniform, up to 64 per foreground class)
@@ -90,7 +93,9 @@ MODE=${1:-}
 GPU=${2:-}
 FOLDS=(0 1 2 3 4)
 DEFAULT_ARMS=(grid_baseline grid_lin_cross grid_lin_self grid_morph_self grid_morph_cross)   # ARMS unset
-ALL_ARMS=("${DEFAULT_ARMS[@]}" grid_morph_ctx)                                              # ARMS may name any
+CTX_ARMS=(grid_morph_ctx grid_morph_ctxlin)                   # decoder-conditioned morph gates (fused kernels, diagnostics)
+ALL_ARMS=("${DEFAULT_ARMS[@]}" "${CTX_ARMS[@]}")                                            # ARMS may name any
+is_ctx() { [[ " ${CTX_ARMS[*]} " == *" $1 "* ]]; }
 ARMS_GIVEN=0
 if [[ -n "${ARMS:-}" ]]; then
   ARMS_GIVEN=1
@@ -115,7 +120,7 @@ GATE_DIAG_EVERY=$((10#$GATE_DIAG_EVERY)); GATE_DIAG_PIXELS=$((10#$GATE_DIAG_PIXE
 DIAG_FLAGS=""
 if [[ "$GATE_DIAG_EVERY" -gt 0 ]]; then
   DIAG_FLAGS=" --gate-diag-every $GATE_DIAG_EVERY --gate-diag-pixels $GATE_DIAG_PIXELS"
-  DIAG_NOTE="before first update and every $GATE_DIAG_EVERY steps, $GATE_DIAG_PIXELS positions/image/level (morph_ctx only)"
+  DIAG_NOTE="before first update and every $GATE_DIAG_EVERY steps, $GATE_DIAG_PIXELS positions/image/level (ctx arms only)"
 else
   DIAG_NOTE="off"
 fi
@@ -154,6 +159,7 @@ flags() {   # train_eval.py flags of an arm
     grid_morph_self)  echo "--morph-unet none --morph-attn --morph-attn-src self" ;;
     grid_morph_cross) echo "--morph-unet none --morph-attn --morph-attn-src cross" ;;
     grid_morph_ctx)   echo "--morph-unet none --morph-attn --morph-attn-src ctx$DIAG_FLAGS" ;;
+    grid_morph_ctxlin) echo "--morph-unet none --morph-attn --morph-attn-src ctx_lin$DIAG_FLAGS" ;;
   esac
 }
 
@@ -214,10 +220,13 @@ sys.exit(0 if ok else 1)" || { echo "!! torch sees no GPU: is the morph-unet env
   local fused
   fused=$(python3 -c 'from networks import morph_cuda; print(morph_cuda.cuda_morph_available())') || exit 1
   echo "fused morph CUDA kernels loaded: $fused"
-  if [[ " ${ARMS[*]} " == *" grid_morph_ctx "* && "${MORPH_NO_CUDA:-0}" != 1 && "$fused" != True ]]; then
-    echo "!! ctx requires the fused kernels for this comparison. Check the build with python3 networks/morph_cuda.py --verbose"
-    exit 1
-  fi
+  local arm
+  for arm in "${ARMS[@]}"; do
+    if is_ctx "$arm" && [[ "${MORPH_NO_CUDA:-0}" != 1 && "$fused" != True ]]; then
+      echo "!! $arm requires the fused kernels for this comparison. Check the build with python3 networks/morph_cuda.py --verbose"
+      exit 1
+    fi
+  done
 }
 
 verify_quick_smoke() {
@@ -283,10 +292,12 @@ case "$MODE" in
       eval_flag=--fast-eval
       if [[ "$MODE" == "quick-smoke" ]]; then
         eval_flag=--skip-test
-      elif [[ "$ARM" == grid_morph_ctx ]]; then
+      elif is_ctx "$ARM"; then
         eval_flag=--skip-test
         if [[ "${MORPH_NO_CUDA:-0}" != 1 ]]; then
-          checks=(python3 -m pytest -q tests/test_attention_grid.py tests/test_models.py -k ctx)
+          # the focused CUDA tests of this gate only ("ctx" alone would also select the ctx_lin ones)
+          if [[ "$ARM" == grid_morph_ctxlin ]]; then sel="ctx_lin"; else sel="ctx and not ctx_lin"; fi
+          checks=(python3 -m pytest -q tests/test_attention_grid.py tests/test_models.py -k "$sel")
           if [[ "$DRY" == "1" ]]; then
             echo "   DRY: ${checks[*]}"
           else
@@ -305,7 +316,7 @@ case "$MODE" in
       rc=$?
       if [[ $rc -eq 0 && "$MODE" == "quick-smoke" ]]; then
         diag_path=""
-        if [[ "$ARM" == grid_morph_ctx && "$GATE_DIAG_EVERY" -gt 0 ]]; then
+        if is_ctx "$ARM" && [[ "$GATE_DIAG_EVERY" -gt 0 ]]; then
           diag_path="$RESULTS/${TAG}_f0_gate_diag.csv"
         fi
         verify_quick_smoke "$LOG" "$diag_path" "$GATE_DIAG_EVERY" "$smoke_steps"

@@ -1,4 +1,4 @@
-"""Small CPU checks for the ctx gate and training diagnostics. CUDA parity lives in the grid/model tests."""
+"""Small CPU checks for the ctx / ctx_lin gates and training diagnostics. CUDA parity lives in the grid/model tests."""
 import csv
 from copy import deepcopy
 
@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from networks.morph_attention import MorphAttentionGate, MorphAttentionUNet
 from networks.morph_unet import MorphUNet
-from utilities.gate_train_diag import GateTrainDiag
+from utilities.gate_train_diag import GateTrainDiag, summary_line
 
 
 def test_ctx_identity_then_both_branches_learn():
@@ -198,3 +198,117 @@ def test_ctx_initial_snapshot_schedule_and_resume(tmp_path, every):
     with path.open() as f:
         assert [r["epoch"] for r in csv.DictReader(f)] == ["0", "1"]
     resumed.close()
+
+
+# ----- ctx_lin: the self gate plus a linear decoder term ------------------------------------------------------------
+def test_ctx_lin_starts_at_identity_and_learns_both_blocks_at_once():
+    torch.manual_seed(5)
+    gate = MorphAttentionGate(4, source="ctx_lin")
+    assert set(gate.state_dict()) == {"morph.se", "morph.beta", "gate.weight", "gate.bias"}
+    assert gate.gate.weight.shape == (4, 12, 1, 1) and torch.count_nonzero(gate.gate.weight) == 0
+    x, g = (torch.randn(2, 4, 8, 8, requires_grad=True) for _ in range(2))
+    y = gate(x, g)
+    assert torch.equal(y, x)
+    y.square().mean().backward()
+    wh, wg = gate.gate.weight.grad.split((8, 4), dim=1)
+    assert wh.abs().sum() > 0 and wg.abs().sum() > 0          # no zero psi in front: both blocks learn at step 1
+    for grad in (gate.morph.se.grad, g.grad):                 # the zero conv still blocks the paths into the inputs
+        assert torch.count_nonzero(grad) == 0
+    with pytest.raises(ValueError, match="warm"):
+        MorphAttentionGate(4, source="ctx_lin", warm=0.5)
+    with pytest.raises(ValueError, match="decoder"):
+        gate(x)
+    with pytest.raises(ValueError, match="shape"):
+        gate(x, g[:, :3])
+
+
+def test_ctx_lin_is_the_self_gate_plus_a_decoder_term():
+    torch.manual_seed(6)
+    self_gate = MorphAttentionGate(4, source="self").double()
+    with torch.no_grad():
+        for p in (self_gate.morph.se, self_gate.gate.weight, self_gate.gate.bias):
+            p.normal_(std=0.3)
+    lin = MorphAttentionGate(4, source="ctx_lin").double()
+    with torch.no_grad():
+        lin.morph.se.copy_(self_gate.morph.se)
+        lin.gate.bias.copy_(self_gate.gate.bias)
+        lin.gate.weight[:, :8].copy_(self_gate.gate.weight)
+    x, g = torch.randn(2, 2, 4, 8, 9, dtype=torch.float64)
+    torch.testing.assert_close(lin(x, g), self_gate(x, g))     # W_g = 0: exactly the self gate
+    with torch.no_grad():
+        lin.gate.weight[:, 8:].normal_(std=0.3)
+        th, bh = lin.morph.tophat_bothat(x)
+        wh, wg = lin.gate.weight.split((8, 4), dim=1)
+        z = F.conv2d(torch.cat((th, bh), dim=1), wh) + F.conv2d(g, wg) + lin.gate.bias.view(1, -1, 1, 1)
+    torch.testing.assert_close(lin(x, g), x * 2 * torch.sigmoid(z))
+    assert not torch.allclose(lin(x, g), self_gate(x, g))
+
+
+def test_ctx_lin_unet_parameters_baseline_start_and_strict_loading():
+    kw = dict(num_classes=3, fs=4, config="none")
+    torch.manual_seed(1)
+    baseline = MorphUNet(**kw).eval()
+    torch.manual_seed(1)
+    net = MorphAttentionUNet(**kw, attn_src="ctx_lin").eval()
+    x = torch.randn(2, 1, 32, 32)
+    with torch.no_grad():
+        torch.testing.assert_close(net(x), baseline(x), rtol=0, atol=0)
+    for c, gate in zip((4, 8, 16, 32), (net.att1, net.att2, net.att3, net.att4)):
+        assert gate.gate.weight.shape == (c, 3 * c, 1, 1)
+        assert sum(p.numel() for p in gate.parameters()) == 3 * c * c + 10 * c
+    MorphAttentionUNet(**kw, attn_src="ctx_lin").load_state_dict(net.state_dict(), strict=True)
+    for other in ("self", "ctx"):                              # a ctx_lin checkpoint never loads as another arm
+        with pytest.raises(RuntimeError):
+            MorphAttentionUNet(**kw, attn_src=other).load_state_dict(net.state_dict(), strict=True)
+    full = MorphAttentionUNet(num_classes=3, fs=64, config="none", attn_src="ctx_lin")
+    assert sum(p.numel() for p in full.parameters()) == 32_084_803
+
+
+def test_ctx_lin_diagnostics_against_full_maps():
+    torch.manual_seed(7)
+    gate = MorphAttentionGate(4, source="ctx_lin")
+    with torch.no_grad():
+        for p in (gate.morph.se, gate.gate.weight, gate.gate.bias):
+            p.normal_(std=0.3)
+    x, g = torch.randn(2, 2, 4, 8, 9)
+    diag = GateTrainDiag(gate, every=1, pixels=100, verbose=False)
+    diag.begin_epoch(2)
+    y = measured_step(gate, diag, 1, x, g)
+    row, = diag.end_epoch(2)
+    diag.close()
+    assert row["n_positions"] == 2 * 8 * 9
+    assert row["relu_active_frac"] is None and row["relu_switch_g_frac"] is None and row["grad_rms_psi"] is None
+    assert (row["n_grad_steps_wh"], row["n_grad_steps_wg"], row["n_grad_steps_psi"]) == (1, 1, 0)
+    assert "relu" not in summary_line([row])
+    with torch.no_grad():
+        th, bh = gate.morph.tophat_bothat(x)
+        wh, wg = gate.gate.weight.split((8, 4), dim=1)
+        h = F.conv2d(torch.cat((th, bh), dim=1), wh)
+        d = F.conv2d(g, wg)
+        b = gate.gate.bias.view(1, -1, 1, 1)
+        alpha = 2 * (h + d + b).sigmoid()
+        torch.testing.assert_close(y, x * alpha)
+        gw = gate.gate.weight.grad
+        for key, v in (("rms_h_proj", h), ("rms_g_proj", d), ("grad_rms_wh", gw[:, :8]), ("grad_rms_wg", gw[:, 8:])):
+            assert row[key] == pytest.approx(v.square().mean().sqrt().item(), rel=1e-5)
+        for key, v in (("delta_decoder", (alpha - 2 * (h + b).sigmoid()).abs()),
+                       ("delta_morph", (alpha - 2 * (d + b).sigmoid()).abs()),
+                       ("gate_mean", alpha), ("logit_mean", h + d + b)):
+            assert row[key] == pytest.approx(v.mean().item(), abs=1e-6)
+
+
+def test_ctx_lin_initial_snapshot(tmp_path):
+    torch.manual_seed(8)
+    path = tmp_path / "diag.csv"
+    gate = MorphAttentionGate(4, source="ctx_lin")
+    x, g = torch.randn(2, 2, 4, 8, 8)
+    diag = GateTrainDiag(gate, every=50, pixels=7, csv_path=path, verbose=False)
+    diag.begin_epoch(1)
+    measured_step(gate, diag, 1, x, g)
+    diag.close()
+    with path.open() as f:
+        row, = csv.DictReader(f)
+    assert row["epoch"] == "0" and float(row["gate_mean"]) == 1
+    assert float(row["delta_decoder"]) == 0 and float(row["delta_morph"]) == 0
+    assert float(row["grad_rms_wh"]) > 0 and float(row["grad_rms_wg"]) > 0   # unlike ctx: learns from step 1
+    assert row["grad_rms_psi"] == "" and row["relu_active_frac"] == "" and row["relu_switch_g_frac"] == ""

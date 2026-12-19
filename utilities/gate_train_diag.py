@@ -1,9 +1,13 @@
-"""Read-only measurements of ctx gates during training.
+"""Read-only measurements of ctx and ctx_lin gates during training.
 
 Sample the same spatial positions for TH, BH and g with a private RNG. Recompute
 the two projections and gates in FP32, retaining the shared bias when dropping
 either branch. Record gradients before clipping. Epoch 0 is the first batch
 before any update. Epochs 1+ contain only the scheduled steps.
+
+ctx:     q = psi(relu(a + d + b))    ctx_lin: q = a + d + b  (a = W_h [TH; BH], d = W_g g)
+For ctx_lin the logit splits exactly into the morphology and decoder terms; it has no ReLU
+and no psi, so relu_active_frac, relu_switch_g_frac and grad_rms_psi stay blank.
 """
 import contextlib
 import csv
@@ -48,17 +52,24 @@ class GateTrainDiag:
         self.verbose = verbose
         self.gates = {}
         for name, m in model.named_modules():
-            if isinstance(m, MorphAttentionGate) and m.source == "ctx":
+            if isinstance(m, MorphAttentionGate) and m.source in ("ctx", "ctx_lin"):
                 self.gates[name or "gate"] = m
         if not self.gates:
-            raise ValueError("the model has no ctx gates (MorphAttentionGate with source='ctx')")
+            raise ValueError("the model has no ctx / ctx_lin gates (MorphAttentionGate with source='ctx' or "
+                             "'ctx_lin')")
         self.levels = sorted(self.gates)
         self._level_index = {lvl: i for i, lvl in enumerate(self.levels)}
-        self._handles = [self.gates[lvl].ctx_in.register_forward_hook(self._make_hook(lvl)) for lvl in self.levels]
+        self._handles = [self._first(self.gates[lvl]).register_forward_hook(self._make_hook(lvl))
+                         for lvl in self.levels]
         self._armed = False
         self._epoch, self._step = 0, 0
         self._rows = []
         self._reset()
+
+    @staticmethod
+    def _first(gate):
+        """The 1x1 conv whose input is cat[TH, BH, g]: `ctx_in` for ctx, the single `gate` conv for ctx_lin."""
+        return gate.ctx_in if gate.source == "ctx" else gate.gate
 
     def _reset(self):
         self._acc = {}                             # level -> device tensor of the _SUMS
@@ -95,7 +106,8 @@ class GateTrainDiag:
         for lvl in self._seen:
             gate = self.gates[lvl]
             C = gate.gate.weight.shape[0]
-            gw, gp = gate.ctx_in.weight.grad, gate.gate.weight.grad
+            gw = self._first(gate).weight.grad
+            gp = gate.gate.weight.grad if gate.source == "ctx" else None   # ctx_lin has no psi
             parts, valid = [], self._n_grad[lvl]
             if gw is not None:
                 g2 = gw.detach().float().reshape(C, 3 * C).square()
@@ -174,25 +186,33 @@ class GateTrainDiag:
             idx = idx.to(cat.device, non_blocking=True)
             s = torch.gather(cat.detach().reshape(B, C3, hw), 2, idx.unsqueeze(1).expand(B, C3, n))
             s = s.transpose(1, 2).reshape(B * n, C3).float()            # [B*n, 3C] samples, FP32
-            w = gate.ctx_in.weight.detach().float().reshape(C, C3)
-            b = gate.ctx_in.bias.detach().float()
-            wp = gate.gate.weight.detach().float().reshape(C, C)
-            bp = gate.gate.bias.detach().float()
+            first = self._first(gate)
+            w = first.weight.detach().float().reshape(C, C3)
+            b = first.bias.detach().float()
             h, gs = s[:, :2 * C], s[:, 2 * C:]
             a = F.linear(h, w[:, :2 * C])
             d = F.linear(gs, w[:, 2 * C:])
             ab = a + b
             t = ab + d
-            q = F.linear(torch.relu(t), wp, bp)
+            if gate.source == "ctx":
+                wp = gate.gate.weight.detach().float().reshape(C, C)
+                bp = gate.gate.bias.detach().float()
+                q = F.linear(torch.relu(t), wp, bp)
+                q_no_g = F.linear(torch.relu(ab), wp, bp)
+                q_no_h = F.linear(torch.relu(d + b), wp, bp)
+                on = t > 0
+                switch = on ^ (ab > 0)
+            else:   # ctx_lin: the logit is t itself; no ReLU (its two columns are left blank in the report)
+                q, q_no_g, q_no_h = t, ab, d + b
+                on = switch = torch.zeros_like(t, dtype=torch.bool)
             alpha = 2.0 * torch.sigmoid(q)
-            alpha_no_g = 2.0 * torch.sigmoid(F.linear(torch.relu(ab), wp, bp))
-            alpha_no_h = 2.0 * torch.sigmoid(F.linear(torch.relu(d + b), wp, bp))
-            on = t > 0
+            alpha_no_g = 2.0 * torch.sigmoid(q_no_g)
+            alpha_no_h = 2.0 * torch.sigmoid(q_no_h)
             dt = self._acc_dtype(s.device)
             # Project the sampled features just once. Reduce per-position statistics by region.
             values = torch.stack([x.sum(1) for x in (
                 h[:, :C].square(), h[:, C:].square(), gs.square(), a.square(), d.square(),
-                on, on ^ (ab > 0), q, q.square(), alpha, alpha.square(), (alpha - 1.0).abs(),
+                on, switch, q, q.square(), alpha, alpha.square(), (alpha - 1.0).abs(),
                 alpha < 0.1, alpha > 1.9, (alpha - alpha_no_g).abs(), (alpha - alpha_no_h).abs())], dim=1)
             v = masks.to(cat.device, dtype=dt, non_blocking=True) @ values.to(dt)
         self._acc[lvl] = v if lvl not in self._acc else self._acc[lvl] + v
@@ -227,13 +247,15 @@ class GateTrainDiag:
             nv = self._n_grad[lvl]
             elems = (2 * C * C, C * C, C * C)
             grad = [math.sqrt(max(gsum[i], 0.0) / (nv[i] * elems[i])) if nv[i] else None for i in range(3)]
+            relu = self.gates[lvl].source == "ctx"   # ctx_lin has no ReLU: blank instead of a misleading 0
             rows.append({
                 "epoch": int(epoch), "level": lvl, "n_steps": self._n_steps[lvl], "n_positions": n_pos,
                 "diag_every": self.every, "diag_pixels": self.pixels, "beta": beta,
                 "rms_th": rms("th2"), "rms_bh": rms("bh2"), "rms_g": rms("g2"),
                 "rms_h_proj": rms("a2"), "rms_g_proj": rms("d2"),
                 "grad_rms_wh": grad[0], "grad_rms_wg": grad[1], "grad_rms_psi": grad[2],
-                "relu_active_frac": mean("active"), "relu_switch_g_frac": mean("switch"),
+                "relu_active_frac": mean("active") if relu else None,
+                "relu_switch_g_frac": mean("switch") if relu else None,
                 "logit_mean": q_mean, "logit_std": std(q_mean, "q2"),
                 "gate_mean": a_mean, "gate_std": std(a_mean, "alpha2"), "gate_abs_dev": mean("absdev"),
                 "sat_low_frac": mean("low"), "sat_high_frac": mean("high"),
@@ -248,7 +270,7 @@ class GateTrainDiag:
                         f"{name}_coverage": coverage / n,
                         f"{name}_rms_h_proj": math.sqrt(m["a2"]),
                         f"{name}_rms_g_proj": math.sqrt(m["d2"]),
-                        f"{name}_relu_switch_g_frac": m["switch"],
+                        f"{name}_relu_switch_g_frac": m["switch"] if relu else None,
                         f"{name}_gate_mean": m["alpha"],
                         f"{name}_gate_abs_dev": m["absdev"],
                         f"{name}_delta_decoder": m["ddec"],
@@ -315,8 +337,10 @@ def summary_line(rows, csv_path=None):
     if r0["epoch"] == 0:
         return "  gate diag before first update | " + " | ".join(
             f"{r['level']} RMS(h) {r['rms_h_proj']:.4g} RMS(g) {r['rms_g_proj']:.4g}" for r in rows)
-    parts = [f"{r['level']} dec {r['delta_decoder']:.4f} morph {r['delta_morph']:.4f} "
-             f"relu {r['relu_active_frac']:.2f} sat {r['sat_low_frac']:.3f}/{r['sat_high_frac']:.3f}" for r in rows]
+    def relu(r):
+        return "" if r["relu_active_frac"] is None else f" relu {r['relu_active_frac']:.2f}"
+    parts = [f"{r['level']} dec {r['delta_decoder']:.4f} morph {r['delta_morph']:.4f}{relu(r)} "
+             f"sat {r['sat_low_frac']:.3f}/{r['sat_high_frac']:.3f}" for r in rows]
     where = f" -> {os.path.basename(csv_path)}" if csv_path else ""
     return (f"  gate diag ep {r0['epoch']} ({r0['n_steps']} steps, {r0['n_positions']} uniform positions/level, "
             f"vessel {r0['vessel_n_positions']} tumour {r0['tumour_n_positions']} at {r0['level']}): "

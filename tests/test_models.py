@@ -102,11 +102,13 @@ def test_attention_gate_trained_weights(dev, warm, k, beta):
                    lambda: randomize_gates(MorphAttentionGate(64, k=k, beta=beta, warm=warm)).train(), x)
 
 
-# the warm self gate of the earlier runs and the ctx gate (Kaiming first layer, psi moved off zero by randomize_gates)
-ATTN_GATES = [("self", 0.5), ("ctx", 0.0)]
+# the warm self gate of the earlier runs, the ctx gate (Kaiming first layer, psi moved off zero by randomize_gates)
+# and the ctx_lin gate (its single 3C -> C conv filled by randomize_gates)
+ATTN_GATES = [("self", 0.5), ("ctx", 0.0), ("ctx_lin", 0.0)]
+ATTN_IDS = ["self-warm0.5", "ctx", "ctx_lin"]
 
 
-@pytest.mark.parametrize("src,warm", ATTN_GATES, ids=["self-warm0.5", "ctx"])
+@pytest.mark.parametrize("src,warm", ATTN_GATES, ids=ATTN_IDS)
 def test_attention_checkpoint_recompute(dev, src, warm):
     """Gradient checkpointing (MORPH_FORCE_CKPT=1) with the CUDA kernels gives the same gradients."""
     torch.manual_seed(0)
@@ -128,7 +130,7 @@ def test_attention_checkpoint_recompute(dev, src, warm):
     assert err < 1e-5, f"checkpointed vs plain gradients rel err {err:.1e}"
 
 
-@pytest.mark.parametrize("src,warm", ATTN_GATES, ids=["self-warm0.5", "ctx"])
+@pytest.mark.parametrize("src,warm", ATTN_GATES, ids=ATTN_IDS)
 def test_attention_bf16(dev, src, warm):
     """bf16 autocast as in train_eval.py: the CUDA error vs fp32 is no larger than PyTorch's."""
     torch.manual_seed(0)
